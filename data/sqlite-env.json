@@ -1,0 +1,13 @@
+{
+  "osType": "linux",
+  "osLabel": "Linux Nativo (4.19.0-gvisor)",
+  "platform": "linux",
+  "arch": "x64",
+  "isWsl": false,
+  "wslDistro": null,
+  "isWindowsMountInWsl": false,
+  "journalMode": "WAL",
+  "storageDir": "/app/applet/data",
+  "dbPath": "/app/applet/data/waconnect.sqlite",
+  "initializedAt": "2026-11-14T20:13:59.901Z"
+}
