@@ -15,7 +15,9 @@ import {
   X,
   Send,
   ShieldCheck,
-  RefreshCw
+  RefreshCw,
+  Phone,
+  MessageCircle
 } from 'lucide-react';
 import { WhatsAppInstance } from '../types';
 import { api } from '../services/api';
@@ -44,6 +46,14 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
   const [activeQrModal, setActiveQrModal] = useState<WhatsAppInstance | null>(null);
   const [isLoadingQr, setIsLoadingQr] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+
+  // Modal de envio de teste
+  const [sendTestModal, setSendTestModal] = useState<WhatsAppInstance | null>(null);
+  const [testPhone, setTestPhone] = useState('');
+  const [testMessage, setTestMessage] = useState('');
+  const [isSendingTest, setIsSendingTest] = useState(false);
+  const [testError, setTestError] = useState('');
+  const [testSuccess, setTestSuccess] = useState(false);
 
   const connectedCount = instances.filter(i => i.status === 'connected').length;
 
@@ -98,6 +108,49 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
     if (window.confirm('Tem certeza que deseja excluir esta instância permanentemente?')) {
       await api.deleteInstance(id);
       onRefresh();
+    }
+  };
+
+  const handleSendTest = async (inst: WhatsAppInstance) => {
+    setSendTestModal(inst);
+    setTestPhone('');
+    setTestMessage('');
+    setTestError('');
+    setTestSuccess(false);
+  };
+
+  const handleSubmitTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sendTestModal) return;
+
+    const phone = testPhone.replace(/\D/g, '');
+    if (!phone || phone.length < 8) {
+      setTestError('Informe um número válido com DDD (ex: 5511999999999).');
+      return;
+    }
+    if (!testMessage.trim()) {
+      setTestError('Informe uma mensagem.');
+      return;
+    }
+
+    setIsSendingTest(true);
+    setTestError('');
+    setTestSuccess(false);
+
+    try {
+      await api.sendMessage({
+        instanceId: sendTestModal.id,
+        to: phone,
+        text: testMessage.trim(),
+        type: 'text'
+      });
+      setTestSuccess(true);
+      setTestMessage('');
+      onRefresh();
+    } catch (err: any) {
+      setTestError(err.message || 'Falha ao enviar mensagem de teste.');
+    } finally {
+      setIsSendingTest(false);
     }
   };
 
@@ -204,6 +257,14 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
                 <div className="flex items-center space-x-1.5 md:min-w-[320px]">
                   {inst.status === 'connected' ? (
                     <>
+                      <button
+                        onClick={() => handleSendTest(inst)}
+                        className="flex-1 flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-900/30 hover:bg-emerald-900/50 text-emerald-300 hover:text-emerald-400 transition"
+                        title="Enviar mensagem de teste"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>Enviar Teste</span>
+                      </button>
                       <button
                         onClick={() => handleDisconnect(inst.id)}
                         className="p-2 rounded-lg bg-rose-900/30 hover:bg-rose-900/50 text-rose-300 hover:text-rose-400 transition"
@@ -351,6 +412,99 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
                 </div>
               </div>
             ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* Envio de Mensagem de Teste Modal */}
+      {sendTestModal && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-[#111827] border border-[#1E293B] rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between pb-3 border-b border-[#1E293B]">
+              <div className="flex items-center space-x-2">
+                <Phone className="w-5 h-5 text-emerald-400" />
+                <h3 className="text-sm font-bold text-white">Enviar Teste - {sendTestModal.name}</h3>
+              </div>
+              <button
+                onClick={() => setSendTestModal(null)}
+                className="text-gray-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-gray-400 mb-2">
+              Envie uma mensagem de teste real via Baileys para validar a conexão.
+            </p>
+
+            {testSuccess ? (
+              <div className="bg-emerald-900/20 border border-emerald-500/30 rounded-xl p-4 text-center">
+                <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto mb-2" />
+                <p className="text-xs font-semibold text-emerald-400">Mensagem enviada com sucesso!</p>
+                <button
+                  onClick={() => setTestSuccess(false)}
+                  className="mt-3 px-3 py-1 rounded-lg bg-emerald-500/20 text-emerald-400 text-xs hover:bg-emerald-500/40 transition"
+                >
+                  Enviar outra
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitTest} className="space-y-4">
+                {testError && (
+                  <div className="flex items-center gap-2 p-3 rounded-lg bg-rose-950/50 border border-rose-800/50 text-rose-200 text-xs flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+                    <span>{testError}</span>
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-medium text-gray-300 mb-1">Telefone (com DDD)</label>
+                  <input
+                    type="tel"
+                    value={testPhone}
+                    onChange={(e) => setTestPhone(e.target.value)}
+                    placeholder="5511999999999"
+                    className="w-full px-3 py-2 border border-[#334155] rounded-lg bg-[#0F172A] text-gray-100 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
+                    autoComplete="off"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-gray-300 mb-1">Mensagem</label>
+                  <textarea
+                    value={testMessage}
+                    onChange={(e) => setTestMessage(e.target.value)}
+                    rows={3}
+                    placeholder="Olá! Esta é uma mensagem de teste."
+                    className="w-full px-3 py-2 border border-[#334155] rounded-lg bg-[#0F172A] text-gray-100 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
+                  />
+                </div>
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setSendTestModal(null)}
+                    className="flex-1 px-3 py-2 rounded-lg border border-[#334155] text-gray-300 hover:bg-[#1E293B] transition"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSendingTest}
+                    className="flex-1 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isSendingTest ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>Enviando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        <span>Enviar Teste</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}
