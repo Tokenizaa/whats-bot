@@ -64,6 +64,7 @@ interface BaileysSession {
 export class WhatsAppEngine implements IWhatsAppProvider {
   private sessionsDir: string;
   private baileysSessions: Map<string, BaileysSession> = new Map();
+  private connectingPromises: Map<string, Promise<{ qrCode?: string; pairingCode?: string }>> = new Map();
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
@@ -265,7 +266,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     try {
       const instances = db.getInstances().filter(i => i.provider === 'baileys');
       for (const instance of instances) {
-        // Somente tenta restaurar se já estiver conectada ou em erro (reconexão automática)
+        // Somente tenta restaurar se já estiver conectada ou em erro (reconexão automática).
+        // NÃO restaura status 'qrcode': o QR pode ter expirado e deve ser gerado novamente.
         if (instance.status === 'connected' || instance.status === 'error') {
           console.log(`[Baileys] Restaurando sessão para ${instance.name} (${instance.id})`);
           await this.connectBaileys(instance.id).catch(err => {
@@ -297,39 +299,59 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const instance = db.getInstance(instanceId);
     if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
 
-    // Se já está conectada, com QR pendente ou conectando, não inicia novo socket
-    if (instance.status === 'connected' || instance.status === 'qrcode' || instance.status === 'connecting') {
-      const existing = this.baileysSessions.get(instanceId);
-      return {
-        qrCode: existing?.qrCode ?? instance.qrCode,
-        pairingCode: existing?.pairingCode ?? instance.pairingCode
-      };
+    // Se já existe uma conexão em andamento para esta instância, reutiliza a promise existente.
+    // Impede criação de sockets duplicados para a mesma instância.
+    const existingPromise = this.connectingPromises.get(instanceId);
+    if (existingPromise) {
+      console.log(`[Baileys:${instanceId}] Conexão já em andamento, reutilizando promise existente`);
+      return existingPromise;
     }
 
-    const sessionPath = path.join(this.sessionsDir, instanceId);
-    if (!fs.existsSync(sessionPath)) {
-      fs.mkdirSync(sessionPath, { recursive: true });
+    // Se já está conectada (socket ativo em memória), não inicia novo socket
+    const existingSession = this.baileysSessions.get(instanceId);
+    if (existingSession && existingSession.isConnected) {
+      db.updateInstance(instanceId, { status: 'connected' });
+      this.broadcast('instance.updated', { instanceId, status: 'connected' });
+      return { qrCode: undefined, pairingCode: undefined };
     }
 
-    // Check if already connecting/connected (in-memory session)
-    const existing = this.baileysSessions.get(instanceId);
-    if (existing && (existing.isConnected || existing.qrCode)) {
-      return { qrCode: existing.qrCode, pairingCode: existing.pairingCode };
-    }
+    // Cria a promise que será resolvida quando o QR chegar, a conexão abrir, ou houver timeout
+    let qrResolve: ((value: { qrCode?: string; pairingCode?: string }) => void) | undefined;
+    let qrReject: ((err: Error) => void) | undefined;
 
-    db.updateInstance(instanceId, { status: 'connecting' });
-    this.broadcast('instance.updated', { instanceId, status: 'connecting' });
+    const qrPromise = new Promise<{ qrCode?: string; pairingCode?: string }>((resolve, reject) => {
+      qrResolve = resolve;
+      qrReject = reject;
+    });
+
+    // Guarda a promise para evitar sockets duplicados enquanto a conexão está em andamento
+    this.connectingPromises.set(instanceId, qrPromise);
 
     try {
+      // Limpa QR antigo e estado anterior ANTES de iniciar nova conexão.
+      // Nunca reutiliza QR Code persistido de uma conexão anterior — o QR é temporário.
+      db.updateInstance(instanceId, {
+        status: 'connecting',
+        qrCode: undefined,
+        pairingCode: undefined,
+        failureReason: undefined
+      });
+      this.broadcast('instance.updated', { instanceId, status: 'connecting' });
+      db.addLog('info', 'baileys', `Iniciando nova conexão Baileys para "${instance.name}" (${instanceId})`);
+
+      const sessionPath = path.join(this.sessionsDir, instanceId);
+      if (!fs.existsSync(sessionPath)) {
+        fs.mkdirSync(sessionPath, { recursive: true });
+      }
+
       // Get latest Baileys version
       const { version, isLatest } = await fetchLatestBaileysVersion();
-      console.log(`[Baileys] Versão: ${version.join('.')}, Latest: ${isLatest}`);
+      console.log(`[Baileys:${instanceId}] Versão: ${version.join('.')}, Latest: ${isLatest}`);
 
-      // Load auth state from file system
+      // Load auth state from file system (preserva credenciais de sessões já pareadas)
       const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
 
       // Create socket
-      // Helper to convert any log argument to string
       const logFn = (level: string, args: any[]) => {
         const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
         const methods: Record<string, (...data: any[]) => void> = {
@@ -391,12 +413,14 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       this.baileysSessions.set(instanceId, session);
 
-      // Handle connection updates
+      // Handle connection updates — única fonte autêntica de QR Code
       socket.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr, isNewLogin } = update;
 
         if (qr) {
-          // Real QR Code from WhatsApp
+          // Real QR Code do Baileys — não é reutilizado, não é estático, não é inventado
+          console.log(`[Baileys:${instanceId}] Evento QR Code recebido do Baileys`);
+
           const qrCodeDataUrl = await QRCode.toDataURL(qr, {
             margin: 2,
             width: 320,
@@ -404,7 +428,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           });
 
           session.qrCode = qrCodeDataUrl;
-          session.pairingCode = undefined; // QR mode doesn't use pairing code
+          session.pairingCode = undefined;
 
           db.updateInstance(instanceId, {
             status: 'qrcode',
@@ -420,6 +444,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           });
 
           db.addLog('info', 'baileys', `QR Code REAL gerado para "${instance.name}" (${instanceId})`);
+          console.log(`[Baileys:${instanceId}] QR Code gerado e publicado via SSE`);
+
+          // Resolve a promise de conexão com o QR Code autêntico
+          if (qrResolve) {
+            qrResolve!({ qrCode: qrCodeDataUrl });
+            qrResolve = undefined;
+          }
         }
 
         if (connection === 'open') {
@@ -445,20 +476,25 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrCode = undefined;
           session.phone = phone;
 
-          // Start ping interval for connection health monitoring
           this.startPingInterval(instanceId);
 
           this.broadcast('instance.updated', { instanceId, status: 'connected', phone });
           await this.dispatchWebhooks('instance.connected', { instanceId, phone });
 
           db.addLog('info', 'baileys', `Instância "${instance.name}" (${instanceId}) CONECTADA ao +${phone}`);
+          console.log(`[Baileys:${instanceId}] Conexão estabelecida com +${phone}`);
+
+          // Resolve promise se ainda não resolvida (conexão sem QR, já autenticada via credenciais)
+          if (qrResolve) {
+            qrResolve!({ qrCode: undefined, pairingCode: undefined });
+            qrResolve = undefined;
+          }
         }
 
         if (connection === 'close') {
           session.isConnected = false;
           session.connectionHealthy = false;
 
-          // Clear ping interval
           if (session.pingInterval) clearInterval(session.pingInterval);
 
           const boomError = lastDisconnect?.error as import('@hapi/boom').Boom<any> | Error | undefined;
@@ -466,7 +502,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.badSession;
 
           if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
-            // Session invalid, clear creds and require new QR
+            // Sessão inválida, limpa credenciais e exige novo QR
             db.updateInstance(instanceId, {
               status: 'disconnected',
               qrCode: undefined,
@@ -475,7 +511,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
               uptimeSeconds: 0
             });
 
-            // Remove creds file to force new pairing
             const credsPath = path.join(sessionPath, 'creds.json');
             if (fs.existsSync(credsPath)) {
               fs.unlinkSync(credsPath);
@@ -486,7 +521,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
             db.addLog('warn', 'baileys', `Sessão inválida para "${instance.name}", credenciais removidas. Novo QR necessário.`);
           } else if (shouldReconnect && !this.isShuttingDown) {
-            // Use new exponential backoff reconnection logic
             this.handleReconnection(instanceId);
           } else {
             db.updateInstance(instanceId, { status: 'disconnected' });
@@ -496,7 +530,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         }
       });
 
-      // Save credentials when updated
       socket.ev.on('creds.update', saveCreds);
 
       // Handle incoming messages
@@ -536,17 +569,38 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       socket.ev.on('contacts.upsert', () => {
         // Contacts updated
       });
+
+      // Timeout para o QR Code (30 segundos). Se o Baileys não emitir QR nesse período,
+      // a promise é resolvida sem QR e o frontend exibe erro.
+      const qrTimeout = setTimeout(() => {
+        if (qrResolve) {
+          console.warn(`[Baileys:${instanceId}] Timeout aguardando QR Code (30s)`);
+          qrResolve!({ qrCode: undefined, pairingCode: undefined });
+          qrResolve = undefined;
+          db.updateInstance(instanceId, { status: 'error', failureReason: 'Timeout aguardando QR Code do WhatsApp' });
+          this.broadcast('instance.updated', { instanceId, status: 'error' });
+        }
+      }, 30000);
+      qrTimeout.unref?.();
+
+      // Aguarda o resultado: QR Code, conexão aberta, ou timeout
+      const result = await qrPromise;
+
+      return result;
     } catch (err: any) {
       console.error(`[Baileys] Erro ao conectar ${instanceId}:`, err);
       db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
       this.broadcast('instance.updated', { instanceId, status: 'error' });
       db.addLog('error', 'baileys', `Erro na conexão "${instanceId}": ${err.message}`);
+      if (qrReject) {
+        qrReject!(err);
+        qrReject = undefined;
+      }
       throw err;
+    } finally {
+      // Remove a promise em andamento para permitir novas tentativas posteriormente
+      this.connectingPromises.delete(instanceId);
     }
-
-    // Return current QR if available
-    const session = this.baileysSessions.get(instanceId);
-    return { qrCode: session?.qrCode, pairingCode: session?.pairingCode };
   }
 
   private async handleIncomingMessage(instanceId: string, msg: proto.IWebMessageInfo, socket: ReturnType<typeof makeWASocket>) {

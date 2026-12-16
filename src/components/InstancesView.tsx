@@ -44,7 +44,6 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
   const [activeQrModal, setActiveQrModal] = useState<WhatsAppInstance | null>(null);
   const [isLoadingQr, setIsLoadingQr] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [refreshInterval, setRefreshInterval] = useState<NodeJS.Timeout | null>(null);
 
   const connectedCount = instances.filter(i => i.status === 'connected').length;
 
@@ -52,29 +51,20 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
   const liveInstance = activeQrModal ? instances.find(i => i.id === activeQrModal.id) : undefined;
   const liveQrCode = liveInstance?.qrCode;
 
-  // Atualiza a lista periodicamente para refletir estados reais do backend (QR, conectado, erro)
-  useEffect(() => {
-    const interval = setInterval(() => {
-      onRefresh();
-    }, 30000);
-    setRefreshInterval(interval);
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [onRefresh]);
-
   const handleOpenQr = async (inst: WhatsAppInstance) => {
+    // Abre a modal imediatamente com indicador de carregamento.
+    // Não exibe QR Code antigo do SQLite.
     setActiveQrModal(inst);
     setIsLoadingQr(true);
+
+    // Inicia a conexão Baileys (cria o socket, gera o QR Code assincronamente).
+    // O QR Code chega pelo evento connection.update e é entregue via SSE;
+    // o modal lê o qrCode da instância ativa no estado `instances` (atualizado
+    // pelo refreshAll do SSE), não da resposta síncrona desta chamada.
     try {
-      // Inicia a conexão Baileys (cria o socket, gera o QR Code assincronamente).
-      // O QR Code chega pelo evento connection.update e é entregue via SSE;
-      // o modal lê o qrCode da instância ativa no estado `instances` (atualizado
-      // pelo refreshAll do SSE), não da resposta síncrona desta chamada.
       await api.connectInstance(inst.id);
     } catch (err) {
       console.error('Error starting Baileys connection:', err);
-    } finally {
       setIsLoadingQr(false);
     }
   };
