@@ -6,7 +6,6 @@ import { db } from './src/server/db';
 import { whatsappEngine, eventBus } from './src/server/whatsapp-engine';
 import { aiService } from './src/server/ai-service';
 import {
-  authenticateRequest,
   requireAuth,
   requirePermission,
   rateLimit,
@@ -60,7 +59,7 @@ app.use((req, res, next) => {
 // ==========================================
 // REAL-TIME SERVER-SENT EVENTS (SSE)
 // ==========================================
-app.get('/api/events', authenticateRequest, (req, res) => {
+app.get('/api/events', requireAuth(), (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -321,7 +320,7 @@ app.post('/api/auth/clean-sessions', requireAuth(['super_admin', 'admin']), (req
 // PROTECTED API MIDDLEWARE (apenas rotas autenticadas)
 // Todas as rotas /api abaixo exigem autenticação.
 // ==========================================
-app.use('/api', authenticateRequest, (req, res, next) => {
+app.use('/api', requireAuth(), (req, res, next) => {
   // Se não autenticado, 401
   if (!(req as any).auth) {
     return res.status(401).json({ error: 'Não autenticado', code: 'UNAUTHORIZED' });

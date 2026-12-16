@@ -83,14 +83,17 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       fs.mkdirSync(this.sessionsDir, { recursive: true });
     }
 
-    // Restore existing sessions on startup
-    this.restoreSessions();
-
     // Start global health check monitor
     this.startHealthMonitor();
 
     // Handle graceful shutdown
     this.setupGracefulShutdown();
+
+    // Restore existing sessions on startup (não bloqueia o listen do servidor;
+    // executado no próximo tick do event loop para não impedir o app.listen)
+    setTimeout(() => {
+      this.restoreSessions();
+    }, 0);
   }
 
   private setupGracefulShutdown() {
