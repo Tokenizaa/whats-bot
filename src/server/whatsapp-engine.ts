@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { createRequire } from 'module';
 import QRCode from 'qrcode';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
@@ -363,8 +364,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // Usa a versão padrão do Baileys. Não consulta versão remota a cada conexão
       // para evitar dependência de rede e incompatibilidade com versões futuras.
-      const version = require('@whiskeysockets/baileys/package.json').version
-        ? require('@whiskeysockets/baileys/package.json').version.split('.').map(Number)
+      const require = createRequire(import.meta.url);
+      const baileysPkg = require('@whiskeysockets/baileys/package.json');
+      const version = baileysPkg.version
+        ? baileysPkg.version.split('.').map(Number)
         : [7, 2, 2];
       console.log(`[Baileys:${instanceId}] Usando versão do Baileys: ${version.join('.')}`);
 
