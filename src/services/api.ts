@@ -1,31 +1,126 @@
-import { 
-  WhatsAppInstance, 
-  Conversation, 
-  ChatMessage, 
-  Lead, 
-  Pipeline, 
-  Contact, 
-  AutomationRule, 
-  ChatbotConfig, 
-  WebhookEndpoint, 
-  WebhookLog, 
-  AnalyticsSummary, 
-  SystemLogEntry, 
-  ApiKey, 
+import {
+  WhatsAppInstance,
+  Conversation,
+  ChatMessage,
+  Lead,
+  Pipeline,
+  Contact,
+  AutomationRule,
+  ChatbotConfig,
+  WebhookEndpoint,
+  WebhookLog,
+  AnalyticsSummary,
+  SystemLogEntry,
+  ApiKey,
   SystemUser,
   ProductItem,
   WhatsAppTemplate,
   WhatsAppFlow,
   Campaign,
   WabaPhoneNumber,
-  SqliteEnvironmentInfo
+  SqliteEnvironmentInfo,
+  AuthResponse,
+  LoginRequest,
+  RegisterRequest
 } from '../types';
 
+// Auth token getter - will be set by App component
+let getAuthToken: () => string | null = () => null;
+
+export function setAuthTokenGetter(getter: () => string | null) {
+  getAuthToken = getter;
+}
+
+async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(options.headers as Record<string, string> || {})
+  };
+
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    headers
+  });
+
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({ error: 'Request failed' }));
+    throw new Error(error.error || `HTTP ${res.status}`);
+  }
+
+  // Handle 204 No Content
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  return res.json();
+}
+
 export const api = {
+  // --- Auth ---
+  async login(credentials: LoginRequest): Promise<AuthResponse> {
+    return apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(credentials)
+    });
+  },
+
+  async register(userData: RegisterRequest): Promise<AuthResponse['user']> {
+    return apiFetch('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(userData)
+    });
+  },
+
+  async refresh(refreshToken: string): Promise<AuthResponse> {
+    return apiFetch('/api/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken })
+    });
+  },
+
+  async logout(refreshToken: string): Promise<void> {
+    return apiFetch('/api/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken })
+    });
+  },
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    return apiFetch('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+  },
+
+  async getMe(): Promise<{ user: AuthResponse['user']; session: { expiresAt: string } }> {
+    return apiFetch('/api/auth/me');
+  },
+
+  async getUsers(): Promise<AuthResponse['user'][]> {
+    return apiFetch('/api/auth/users');
+  },
+
+  async updateUser(id: string, data: Partial<AuthResponse['user']>): Promise<AuthResponse['user']> {
+    return apiFetch(`/api/auth/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data)
+    });
+  },
+
+  async deleteUser(id: string): Promise<void> {
+    return apiFetch(`/api/auth/users/${id}`, {
+      method: 'DELETE'
+    });
+  },
+
   // --- Instances ---
   async getInstances(): Promise<WhatsAppInstance[]> {
-    const res = await fetch('/api/instances');
-    return res.json();
+    return apiFetch('/api/instances');
   },
 
   async createInstance(params: {
@@ -36,12 +131,10 @@ export const api = {
     phoneNumberId?: string;
     phone?: string;
   }): Promise<WhatsAppInstance> {
-    const res = await fetch('/api/instances', {
+    return apiFetch('/api/instances', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    return res.json();
   },
 
   async setupMetaWaba(params: {
@@ -52,71 +145,57 @@ export const api = {
     accessToken?: string;
     phone?: string;
   }): Promise<WhatsAppInstance> {
-    const res = await fetch('/api/instances/meta-setup', {
+    return apiFetch('/api/instances/meta-setup', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    return res.json();
   },
 
   async connectInstance(id: string): Promise<{ qrCode?: string; pairingCode?: string }> {
-    const res = await fetch(`/api/instances/${id}/connect`, { method: 'POST' });
-    return res.json();
+    return apiFetch(`/api/instances/${id}/connect`, { method: 'POST' });
   },
 
   async confirmPairing(id: string, phone?: string): Promise<WhatsAppInstance> {
-    const res = await fetch(`/api/instances/${id}/confirm-pairing`, {
+    return apiFetch(`/api/instances/${id}/confirm-pairing`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone })
     });
-    return res.json();
   },
 
   async disconnectInstance(id: string): Promise<void> {
-    await fetch(`/api/instances/${id}/disconnect`, { method: 'POST' });
+    return apiFetch(`/api/instances/${id}/disconnect`, { method: 'POST' });
   },
 
   async restartInstance(id: string): Promise<void> {
-    await fetch(`/api/instances/${id}/restart`, { method: 'POST' });
+    return apiFetch(`/api/instances/${id}/restart`, { method: 'POST' });
   },
 
   async deleteInstance(id: string): Promise<void> {
-    await fetch(`/api/instances/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/instances/${id}`, { method: 'DELETE' });
   },
 
   // --- WABA Phone Numbers & Baileys Profile Management ---
   async getWabaPhones(wabaId?: string): Promise<WabaPhoneNumber[]> {
     const url = wabaId ? `/api/waba/phones?wabaId=${encodeURIComponent(wabaId)}` : '/api/waba/phones';
-    const res = await fetch(url);
-    return res.json();
+    return apiFetch(url);
   },
 
   async createWabaPhone(data: Partial<WabaPhoneNumber>): Promise<WabaPhoneNumber> {
-    const res = await fetch('/api/waba/phones', {
+    return apiFetch('/api/waba/phones', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao vincular número WABA');
-    }
-    return res.json();
   },
 
   async updateWabaPhone(id: string, data: Partial<WabaPhoneNumber>): Promise<WabaPhoneNumber> {
-    const res = await fetch(`/api/waba/phones/${id}`, {
+    return apiFetch(`/api/waba/phones/${id}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async deleteWabaPhone(id: string): Promise<void> {
-    await fetch(`/api/waba/phones/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/waba/phones/${id}`, { method: 'DELETE' });
   },
 
   async updateBaileysProfile(params: {
@@ -131,16 +210,10 @@ export const api = {
     executedCommands: string[];
     syncedAt: string;
   }> {
-    const res = await fetch('/api/baileys/profile', {
+    return apiFetch('/api/baileys/profile', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao atualizar perfil via Baileys');
-    }
-    return res.json();
   },
 
   async syncWabaProfile(
@@ -157,27 +230,19 @@ export const api = {
     executedCommands: string[];
     syncedAt: string;
   }> {
-    const res = await fetch(`/api/waba/phones/${wabaPhoneId}/profile`, {
+    return apiFetch(`/api/waba/phones/${wabaPhoneId}/profile`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao sincronizar perfil comercial via API');
-    }
-    return res.json();
   },
 
   // --- Conversations & Messages ---
   async getConversations(): Promise<Conversation[]> {
-    const res = await fetch('/api/conversations');
-    return res.json();
+    return apiFetch('/api/conversations');
   },
 
   async getMessages(conversationId: string): Promise<ChatMessage[]> {
-    const res = await fetch(`/api/messages/${conversationId}`);
-    return res.json();
+    return apiFetch(`/api/messages/${conversationId}`);
   },
 
   async sendMessage(params: {
@@ -188,16 +253,10 @@ export const api = {
     mediaUrl?: string;
     fileName?: string;
   }): Promise<ChatMessage> {
-    const res = await fetch('/api/messages/send', {
+    return apiFetch('/api/messages/send', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Falha ao enviar mensagem');
-    }
-    return res.json();
   },
 
   async sendTemplate(params: {
@@ -206,16 +265,10 @@ export const api = {
     templateId: string;
     parameters?: string[];
   }): Promise<ChatMessage> {
-    const res = await fetch('/api/messages/send-template', {
+    return apiFetch('/api/messages/send-template', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Falha ao enviar template');
-    }
-    return res.json();
   },
 
   async sendProduct(params: {
@@ -223,16 +276,10 @@ export const api = {
     to: string;
     productId: string;
   }): Promise<ChatMessage> {
-    const res = await fetch('/api/messages/send-product', {
+    return apiFetch('/api/messages/send-product', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Falha ao enviar produto');
-    }
-    return res.json();
   },
 
   async sendInteractive(params: {
@@ -240,16 +287,10 @@ export const api = {
     to: string;
     interactiveData: ChatMessage['interactiveData'];
   }): Promise<ChatMessage> {
-    const res = await fetch('/api/messages/send-interactive', {
+    return apiFetch('/api/messages/send-interactive', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Falha ao enviar mensagem interativa');
-    }
-    return res.json();
   },
 
   async sendFlow(params: {
@@ -257,16 +298,10 @@ export const api = {
     to: string;
     flowId: string;
   }): Promise<ChatMessage> {
-    const res = await fetch('/api/messages/send-flow', {
+    return apiFetch('/api/messages/send-flow', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Falha ao enviar flow');
-    }
-    return res.json();
   },
 
   async simulateIncoming(params: {
@@ -276,330 +311,266 @@ export const api = {
     content: string;
     flowPayload?: Record<string, any>;
   }): Promise<ChatMessage> {
-    const res = await fetch('/api/messages/simulate-incoming', {
+    return apiFetch('/api/messages/simulate-incoming', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
-    return res.json();
   },
 
   async markConversationRead(id: string): Promise<void> {
-    await fetch(`/api/conversations/${id}/read`, { method: 'POST' });
+    return apiFetch(`/api/conversations/${id}/read`, { method: 'POST' });
   },
 
   async assignConversation(id: string, agentId: string, agentName: string): Promise<Conversation> {
-    const res = await fetch(`/api/conversations/${id}/assign`, {
+    return apiFetch(`/api/conversations/${id}/assign`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ agentId, agentName })
     });
-    return res.json();
   },
 
   async toggleConversationFavorite(id: string): Promise<Conversation> {
-    const res = await fetch(`/api/conversations/${id}/favorite`, { method: 'POST' });
-    return res.json();
+    return apiFetch(`/api/conversations/${id}/favorite`, { method: 'POST' });
   },
 
   async closeConversation(id: string): Promise<Conversation> {
-    const res = await fetch(`/api/conversations/${id}/status`, {
+    return apiFetch(`/api/conversations/${id}/status`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'closed' })
     });
-    return res.json();
   },
 
   // --- Catalog ---
   async getProducts(): Promise<ProductItem[]> {
-    const res = await fetch('/api/catalog');
-    return res.json();
+    return apiFetch('/api/catalog');
   },
 
   async createProduct(data: Partial<ProductItem>): Promise<ProductItem> {
-    const res = await fetch('/api/catalog', {
+    return apiFetch('/api/catalog', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async updateProduct(id: string, data: Partial<ProductItem>): Promise<ProductItem> {
-    const res = await fetch(`/api/catalog/${id}`, {
+    return apiFetch(`/api/catalog/${id}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async deleteProduct(id: string): Promise<void> {
-    await fetch(`/api/catalog/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/catalog/${id}`, { method: 'DELETE' });
   },
 
   // --- Templates ---
   async getTemplates(): Promise<WhatsAppTemplate[]> {
-    const res = await fetch('/api/templates');
-    return res.json();
+    return apiFetch('/api/templates');
   },
 
   async createTemplate(data: Partial<WhatsAppTemplate>): Promise<WhatsAppTemplate> {
-    const res = await fetch('/api/templates', {
+    return apiFetch('/api/templates', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async deleteTemplate(id: string): Promise<void> {
-    await fetch(`/api/templates/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/templates/${id}`, { method: 'DELETE' });
   },
 
   // --- WhatsApp Flows ---
   async getFlows(): Promise<WhatsAppFlow[]> {
-    const res = await fetch('/api/flows');
-    return res.json();
+    return apiFetch('/api/flows');
   },
 
   async createFlow(data: Partial<WhatsAppFlow>): Promise<WhatsAppFlow> {
-    const res = await fetch('/api/flows', {
+    return apiFetch('/api/flows', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async deleteFlow(id: string): Promise<void> {
-    await fetch(`/api/flows/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/flows/${id}`, { method: 'DELETE' });
   },
 
   // --- Campaigns ---
   async getCampaigns(): Promise<Campaign[]> {
-    const res = await fetch('/api/campaigns');
-    return res.json();
+    return apiFetch('/api/campaigns');
   },
 
   async createCampaign(data: Partial<Campaign>): Promise<Campaign> {
-    const res = await fetch('/api/campaigns', {
+    return apiFetch('/api/campaigns', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async startCampaign(id: string): Promise<any> {
-    const res = await fetch(`/api/campaigns/${id}/start`, { method: 'POST' });
-    return res.json();
+    return apiFetch(`/api/campaigns/${id}/start`, { method: 'POST' });
   },
 
   // --- CRM Leads ---
   async getLeads(): Promise<Lead[]> {
-    const res = await fetch('/api/leads');
-    return res.json();
+    return apiFetch('/api/leads');
   },
 
   async createLead(lead: Partial<Lead>): Promise<Lead> {
-    const res = await fetch('/api/leads', {
+    return apiFetch('/api/leads', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(lead)
     });
-    return res.json();
   },
 
   async updateLead(id: string, lead: Partial<Lead>): Promise<Lead> {
-    const res = await fetch(`/api/leads/${id}`, {
+    return apiFetch(`/api/leads/${id}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(lead)
     });
-    return res.json();
   },
 
   async moveLead(id: string, stageId: string): Promise<Lead> {
-    const res = await fetch(`/api/leads/${id}/move`, {
+    return apiFetch(`/api/leads/${id}/move`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stageId })
     });
-    return res.json();
   },
 
   async deleteLead(id: string): Promise<void> {
-    await fetch(`/api/leads/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/leads/${id}`, { method: 'DELETE' });
   },
 
   async getPipelines(): Promise<Pipeline[]> {
-    const res = await fetch('/api/pipelines');
-    return res.json();
+    return apiFetch('/api/pipelines');
   },
 
   // --- Contacts ---
   async getContacts(): Promise<Contact[]> {
-    const res = await fetch('/api/contacts');
-    return res.json();
+    return apiFetch('/api/contacts');
   },
 
   async createContact(contact: Partial<Contact>): Promise<Contact> {
-    const res = await fetch('/api/contacts', {
+    return apiFetch('/api/contacts', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(contact)
     });
-    return res.json();
   },
 
   async updateContact(id: string, contact: Partial<Contact>): Promise<Contact> {
-    const res = await fetch(`/api/contacts/${id}`, {
+    return apiFetch(`/api/contacts/${id}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(contact)
     });
-    return res.json();
   },
 
   async deleteContact(id: string): Promise<void> {
-    await fetch(`/api/contacts/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/contacts/${id}`, { method: 'DELETE' });
   },
 
   async importContacts(contacts: Partial<Contact>[]): Promise<any> {
-    const res = await fetch('/api/contacts/import', {
+    return apiFetch('/api/contacts/import', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contacts })
     });
-    return res.json();
   },
 
   // --- Automations ---
   async getAutomations(): Promise<AutomationRule[]> {
-    const res = await fetch('/api/automations');
-    return res.json();
+    return apiFetch('/api/automations');
   },
 
   async createAutomation(rule: Partial<AutomationRule>): Promise<AutomationRule> {
-    const res = await fetch('/api/automations', {
+    return apiFetch('/api/automations', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
     });
-    return res.json();
   },
 
   async updateAutomation(id: string, rule: Partial<AutomationRule>): Promise<AutomationRule> {
-    const res = await fetch(`/api/automations/${id}`, {
+    return apiFetch(`/api/automations/${id}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
     });
-    return res.json();
   },
 
   async deleteAutomation(id: string): Promise<void> {
-    await fetch(`/api/automations/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/automations/${id}`, { method: 'DELETE' });
   },
 
   // --- Chatbot & AI ---
   async getChatbot(): Promise<ChatbotConfig> {
-    const res = await fetch('/api/chatbot');
-    return res.json();
+    return apiFetch('/api/chatbot');
   },
 
   async updateChatbot(config: Partial<ChatbotConfig>): Promise<ChatbotConfig> {
-    const res = await fetch('/api/chatbot', {
+    return apiFetch('/api/chatbot', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
     });
-    return res.json();
   },
 
   async getAiCopilotSuggestion(message: string, prompt?: string): Promise<string> {
-    const res = await fetch('/api/ai/suggest', {
+    const data = await apiFetch<{ suggestion: string }>('/api/ai/suggest', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message, prompt })
     });
-    const data = await res.json();
     return data.suggestion;
   },
 
   // --- Webhooks ---
   async getWebhooks(): Promise<WebhookEndpoint[]> {
-    const res = await fetch('/api/webhooks');
-    return res.json();
+    return apiFetch('/api/webhooks');
   },
 
   async createWebhook(data: Partial<WebhookEndpoint>): Promise<WebhookEndpoint> {
-    const res = await fetch('/api/webhooks', {
+    return apiFetch('/api/webhooks', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
-    return res.json();
   },
 
   async deleteWebhook(id: string): Promise<void> {
-    await fetch(`/api/webhooks/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/webhooks/${id}`, { method: 'DELETE' });
   },
 
   async testWebhook(id: string): Promise<any> {
-    const res = await fetch(`/api/webhooks/${id}/test`, { method: 'POST' });
-    return res.json();
+    return apiFetch(`/api/webhooks/${id}/test`, { method: 'POST' });
   },
 
   async getWebhookLogs(): Promise<WebhookLog[]> {
-    const res = await fetch('/api/webhooks/logs');
-    return res.json();
+    return apiFetch('/api/webhooks/logs');
   },
 
   // --- Analytics & Logs ---
   async getAnalytics(): Promise<AnalyticsSummary> {
-    const res = await fetch('/api/analytics');
-    return res.json();
+    return apiFetch('/api/analytics');
   },
 
   async getLogs(): Promise<SystemLogEntry[]> {
-    const res = await fetch('/api/logs');
-    return res.json();
-  },
-
-  async getUsers(): Promise<SystemUser[]> {
-    const res = await fetch('/api/users');
-    return res.json();
+    return apiFetch('/api/logs');
   },
 
   async getApiKeys(): Promise<ApiKey[]> {
-    const res = await fetch('/api/apikeys');
-    return res.json();
+    return apiFetch('/api/apikeys');
   },
 
   async createApiKey(name: string, permissions: string[]): Promise<{ key: string; apiKeyRecord: ApiKey }> {
-    const res = await fetch('/api/apikeys', {
+    return apiFetch('/api/apikeys', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, permissions })
     });
-    return res.json();
   },
 
   async deleteApiKey(id: string): Promise<void> {
-    await fetch(`/api/apikeys/${id}`, { method: 'DELETE' });
+    return apiFetch(`/api/apikeys/${id}`, { method: 'DELETE' });
   },
 
   // --- SQLite Environment Diagnostics ---
   async getSqliteStatus(): Promise<SqliteEnvironmentInfo> {
-    const res = await fetch('/api/system/sqlite-status');
-    return res.json();
+    return apiFetch('/api/system/sqlite-status');
   },
 
   async reinstallSqlite(): Promise<SqliteEnvironmentInfo> {
-    const res = await fetch('/api/system/sqlite-reinstall', { method: 'POST' });
-    return res.json();
+    return apiFetch('/api/system/sqlite-reinstall', { method: 'POST' });
   }
 };

@@ -135,6 +135,8 @@ export const SQLITE_TABLES = [
   'webhooks',
   'webhook_logs',
   'users',
+  'auth_users',
+  'auth_sessions',
   'api_keys',
   'system_logs',
   'products',
@@ -294,6 +296,33 @@ export function applySqliteSchema(sqliteDb: DatabaseSync, env: PlatformDetection
       data_json TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS auth_users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL,
+      status TEXT NOT NULL,
+      avatar TEXT,
+      password_hash TEXT NOT NULL,
+      last_login_at TEXT,
+      data_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_users_email ON auth_users(email);
+
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token TEXT NOT NULL UNIQUE,
+      refresh_token TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_token ON auth_sessions(token);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -357,7 +386,7 @@ export function applySqliteSchema(sqliteDb: DatabaseSync, env: PlatformDetection
 
   upsertMeta.run('os_type', env.osType, env.osType, now);
   upsertMeta.run('os_label', env.osLabel, env.osType, now);
-  upsertMeta.run('schema_version', '3.1.0', env.osType, now);
+  upsertMeta.run('schema_version', '3.2.0', env.osType, now);
   upsertMeta.run('auto_installed_at', now, env.osType, now);
 }
 

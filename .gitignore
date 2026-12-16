@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Runtime data (excluded per render.yaml)
+data/
+sessions/
+*.sqlite
+*.sqlite-*

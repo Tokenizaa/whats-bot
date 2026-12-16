@@ -1,9 +1,21 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { db } from './src/server/db';
 import { whatsappEngine, eventBus } from './src/server/whatsapp-engine';
 import { aiService } from './src/server/ai-service';
+import {
+  authenticateRequest,
+  requireAuth,
+  requirePermission,
+  rateLimit,
+  hashPassword,
+  verifyPassword,
+  generateAccessToken,
+  generateRefreshToken
+} from './src/server/auth';
+import { AuthUser, LoginRequest, RegisterRequest, AuthResponse, UserRole } from './src/types';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -778,6 +790,229 @@ app.get('/api/health', (req, res) => {
       activeSessions: db.getInstances().filter(i => i.status === 'connected').length
     }
   });
+});
+
+// ==========================================
+// AUTHENTICATION ENDPOINTS
+// ==========================================
+
+// Login
+app.post('/api/auth/login', rateLimit(10, 60000), async (req, res) => {
+  try {
+    const { email, password } = req.body as LoginRequest;
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email e senha são obrigatórios' });
+    }
+
+    const user = db.verifyPassword(email, password);
+    if (!user) {
+      db.addLog('warn', 'auth', `Tentativa de login falhou para ${email}`);
+      return res.status(401).json({ error: 'Credenciais inválidas' });
+    }
+
+    // Create session (without auto-save)
+    const session = db.createAuthSessionNoSave(user.id, req.ip, req.get('user-agent'));
+    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role });
+    const refreshToken = session.refreshToken;
+
+    // Update last login (without auto-save)
+    db.updateAuthUserLastLoginNoSave(user.id);
+
+    // Add log (without auto-save)
+    db.addLogNoSave('info', 'auth', `Login bem-sucedido: ${user.email} (${user.role})`);
+
+    // Single save for all operations
+    db.persist();
+
+    const { passwordHash, ...userWithoutPassword } = user;
+    const response: AuthResponse = {
+      user: userWithoutPassword as any,
+      accessToken,
+      refreshToken,
+      expiresIn: 15 * 60
+    };
+
+    res.json(response);
+  } catch (err: any) {
+    console.error('[Auth] Login error:', err);
+    res.status(500).json({ error: 'Erro interno do servidor' });
+  }
+});
+
+// Register (super_admin only)
+app.post('/api/auth/register', requireAuth(['super_admin']), async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body as RegisterRequest;
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'Nome, email e senha são obrigatórios' });
+    }
+
+    const existing = db.getAuthUserByEmail(email);
+    if (existing) {
+      return res.status(409).json({ error: 'Email já cadastrado' });
+    }
+
+    const validRoles: UserRole[] = ['super_admin', 'admin', 'supervisor', 'agent'];
+    const userRole = role && validRoles.includes(role) ? role : 'agent';
+
+    const user = db.createAuthUser({ name, email, password, role: userRole });
+    db.addLog('info', 'auth', `Usuário criado: ${user.email} (${user.role}) por ${(req as any).auth.user.email}`);
+
+    const { passwordHash, ...userWithoutPassword } = user;
+    res.status(201).json(userWithoutPassword);
+  } catch (err: any) {
+    console.error('[Auth] Register error:', err);
+    res.status(500).json({ error: 'Erro interno do servidor' });
+  }
+});
+
+// Refresh token
+app.post('/api/auth/refresh', async (req, res) => {
+  try {
+    const { refreshToken } = req.body;
+    if (!refreshToken) {
+      return res.status(400).json({ error: 'Refresh token é obrigatório' });
+    }
+
+    const session = db.getAuthSessionByRefreshToken(refreshToken);
+    if (!session) {
+      return res.status(401).json({ error: 'Refresh token inválido ou expirado' });
+    }
+
+    const user = db.getAuthUser(session.userId);
+    if (!user || user.status !== 'active') {
+      return res.status(401).json({ error: 'Usuário inválido' });
+    }
+
+    // Delete old session and create new one
+    db.deleteAuthSession(session.token);
+    const newSession = db.createAuthSession(user.id, req.ip, req.get('user-agent'));
+    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role });
+
+    const { passwordHash, ...userWithoutPassword } = user;
+    res.json({
+      user: userWithoutPassword,
+      accessToken,
+      refreshToken: newSession.refreshToken,
+      expiresIn: 15 * 60
+    });
+  } catch (err: any) {
+    console.error('[Auth] Refresh error:', err);
+    res.status(500).json({ error: 'Erro interno do servidor' });
+  }
+});
+
+// Logout
+app.post('/api/auth/logout', requireAuth(), async (req, res) => {
+  try {
+    const auth = (req as any).auth;
+    db.deleteAuthSession(auth.session.token);
+    db.addLog('info', 'auth', `Logout: ${auth.user.email}`);
+    res.json({ message: 'Logout realizado com sucesso' });
+  } catch (err: any) {
+    console.error('[Auth] Logout error:', err);
+    res.status(500).json({ error: 'Erro interno do servidor' });
+  }
+});
+
+// Get current user
+app.get('/api/auth/me', requireAuth(), async (req, res) => {
+  try {
+    const auth = (req as any).auth;
+    const { passwordHash, ...userWithoutPassword } = auth.user;
+    res.json({ user: userWithoutPassword, session: { expiresAt: auth.session.expiresAt } });
+  } catch (err: any) {
+    console.error('[Auth] Me error:', err);
+    res.status(500).json({ error: 'Erro interno do servidor' });
+  }
+});
+
+// Change password
+app.post('/api/auth/change-password', requireAuth(), async (req, res) => {
+  try {
+    const auth = (req as any).auth;
+    const { currentPassword, newPassword } = req.body;
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Senha atual e nova senha são obrigatórias' });
+    }
+    if (newPassword.length < 8) {
+      return res.status(400).json({ error: 'A nova senha deve ter pelo menos 8 caracteres' });
+    }
+
+    const valid = verifyPassword(currentPassword, auth.user.passwordHash);
+    if (!valid) {
+      return res.status(401).json({ error: 'Senha atual incorreta' });
+    }
+
+    const newHash = hashPassword(newPassword);
+    db.updateAuthUser(auth.user.id, { passwordHash: newHash });
+    db.addLog('info', 'auth', `Senha alterada: ${auth.user.email}`);
+    res.json({ message: 'Senha alterada com sucesso' });
+  } catch (err: any) {
+    console.error('[Auth] Change password error:', err);
+    res.status(500).json({ error: 'Erro interno do servidor' });
+  }
+});
+
+// List users (admin+)
+app.get('/api/auth/users', requireAuth(['super_admin', 'admin']), (req, res) => {
+  const users = db.getAuthUsers().map(u => {
+    const { passwordHash, ...userWithoutPassword } = u;
+    return userWithoutPassword;
+  });
+  res.json(users);
+});
+
+// Update user (super_admin only)
+app.put('/api/auth/users/:id', requireAuth(['super_admin']), (req, res) => {
+  const { name, email, role, status, avatar } = req.body;
+  const updated = db.updateAuthUser(req.params.id, { name, email, role, status, avatar });
+  if (!updated) return res.status(404).json({ error: 'Usuário não encontrado' });
+  const { passwordHash, ...userWithoutPassword } = updated;
+  db.addLog('info', 'auth', `Usuário atualizado: ${updated.email} por ${(req as any).auth.user.email}`);
+  res.json(userWithoutPassword);
+});
+
+// Delete user (super_admin only)
+app.delete('/api/auth/users/:id', requireAuth(['super_admin']), (req, res) => {
+  if (req.params.id === (req as any).auth.user.id) {
+    return res.status(400).json({ error: 'Não pode excluir a si mesmo' });
+  }
+  const success = db.deleteAuthUser(req.params.id);
+  if (!success) return res.status(404).json({ error: 'Usuário não encontrado' });
+  db.addLog('info', 'auth', `Usuário excluído: ${req.params.id} por ${(req as any).auth.user.email}`);
+  res.json({ message: 'Usuário excluído com sucesso' });
+});
+
+// Clean expired sessions
+app.post('/api/auth/clean-sessions', requireAuth(['super_admin', 'admin']), (req, res) => {
+  const count = db.deleteExpiredAuthSessions();
+  res.json({ cleaned: count });
+});
+
+// ==========================================
+// PROTECTED API MIDDLEWARE
+// ==========================================
+// Apply authentication to all /api/* routes except auth and public endpoints
+const publicApiPaths = [
+  '/api/health',
+  '/api/events',
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/refresh',
+  '/api/auth/logout',
+  '/api/auth/me',
+  '/api/auth/change-password',
+  '/api/auth/users',
+  '/api/webhook/meta'  // Meta webhook endpoint
+];
+
+app.use('/api', (req, res, next) => {
+  if (publicApiPaths.some(p => req.path.startsWith(p))) {
+    return next();
+  }
+  // Apply auth middleware
+  requireAuth()(req, res, next);
 });
 
 // ==========================================

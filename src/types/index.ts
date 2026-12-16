@@ -320,6 +320,70 @@ export interface SystemLogEntry {
   timestamp: string;
 }
 
+// ==========================================
+// AUTHENTICATION & AUTHORIZATION
+// ==========================================
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: 'super_admin' | 'admin' | 'supervisor' | 'agent';
+  avatar?: string;
+  status: 'active' | 'inactive';
+  passwordHash: string;
+  lastLoginAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthSession {
+  id: string;
+  userId: string;
+  token: string;
+  refreshToken: string;
+  expiresAt: string;
+  createdAt: string;
+  ipAddress?: string;
+  userAgent?: string;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface RegisterRequest {
+  name: string;
+  email: string;
+  password: string;
+  role?: 'super_admin' | 'admin' | 'supervisor' | 'agent';
+}
+
+export interface AuthResponse {
+  user: Omit<AuthUser, 'passwordHash'>;
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+}
+
+export interface JWTPayload {
+  sub: string;
+  email: string;
+  role: string;
+  iat: number;
+  exp: number;
+}
+
+export type UserRole = 'super_admin' | 'admin' | 'supervisor' | 'agent';
+
+export interface PermissionCheck {
+  userId: string;
+  resource: string;
+  action: string;
+  allowed: boolean;
+}
+
 export interface AnalyticsSummary {
   totalSent: number;
   totalReceived: number;

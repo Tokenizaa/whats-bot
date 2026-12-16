@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   initializeSqliteEngine,
@@ -7,20 +8,20 @@ import {
   applySqliteSchema,
   PlatformDetectionResult
 } from './sqlite-bootstrap';
-import { 
-  WhatsAppInstance, 
-  Contact, 
-  Conversation, 
-  ChatMessage, 
-  Lead, 
-  Pipeline, 
-  AutomationRule, 
-  ChatbotConfig, 
-  WebhookEndpoint, 
-  WebhookLog, 
-  SystemUser, 
-  ApiKey, 
-  SystemLogEntry, 
+import {
+  WhatsAppInstance,
+  Contact,
+  Conversation,
+  ChatMessage,
+  Lead,
+  Pipeline,
+  AutomationRule,
+  ChatbotConfig,
+  WebhookEndpoint,
+  WebhookLog,
+  SystemUser,
+  ApiKey,
+  SystemLogEntry,
   AnalyticsSummary,
   ProductItem,
   WhatsAppTemplate,
@@ -28,7 +29,10 @@ import {
   Campaign,
   BusinessProfile,
   WabaPhoneNumber,
-  SqliteEnvironmentInfo
+  SqliteEnvironmentInfo,
+  AuthUser,
+  AuthSession,
+  UserRole
 } from '../types';
 
 interface DatabaseSchema {
@@ -44,6 +48,8 @@ interface DatabaseSchema {
   webhooks: WebhookEndpoint[];
   webhookLogs: WebhookLog[];
   users: SystemUser[];
+  authUsers: AuthUser[];
+  authSessions: AuthSession[];
   apiKeys: ApiKey[];
   logs: SystemLogEntry[];
   products: ProductItem[];
@@ -75,6 +81,74 @@ const INITIAL_USERS: SystemUser[] = [
   { id: 'user-2', name: 'Marina Fontes', email: 'marina@empresa.com.br', role: 'admin', status: 'active', avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80' },
   { id: 'user-3', name: 'Lucas Prado', email: 'lucas@empresa.com.br', role: 'supervisor', status: 'active', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80' },
   { id: 'user-4', name: 'Beatriz Lima', email: 'beatriz@empresa.com.br', role: 'agent', status: 'active', avatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80' }
+];
+
+// Password hashing utilities (PBKDF2 with SHA-256)
+const SALT_LENGTH = 32;
+const HASH_LENGTH = 64;
+const ITERATIONS = 100000;
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(SALT_LENGTH);
+  const hash = crypto.pbkdf2Sync(password, salt, ITERATIONS, HASH_LENGTH, 'sha256');
+  return `${ITERATIONS}:${salt.toString('hex')}:${hash.toString('hex')}`;
+}
+
+function verifyPassword(password: string, hashedPassword: string): boolean {
+  const [iterations, saltHex, hashHex] = hashedPassword.split(':');
+  const salt = Buffer.from(saltHex, 'hex');
+  const hash = crypto.pbkdf2Sync(password, salt, parseInt(iterations), HASH_LENGTH, 'sha256');
+  return hash.toString('hex') === hashHex;
+}
+
+// Initial auth users with hashed passwords (default password: "admin123" for all)
+const DEFAULT_PASSWORD_HASH = hashPassword('admin123');
+
+const INITIAL_AUTH_USERS: AuthUser[] = [
+  {
+    id: 'auth-user-1',
+    name: 'Carlos Silveira',
+    email: 'carlos@empresa.com.br',
+    role: 'super_admin',
+    status: 'active',
+    avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+    passwordHash: DEFAULT_PASSWORD_HASH,
+    createdAt: '2026-10-15T08:00:00Z',
+    updatedAt: new Date().toISOString()
+  },
+  {
+    id: 'auth-user-2',
+    name: 'Marina Fontes',
+    email: 'marina@empresa.com.br',
+    role: 'admin',
+    status: 'active',
+    avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80',
+    passwordHash: DEFAULT_PASSWORD_HASH,
+    createdAt: '2026-10-15T08:00:00Z',
+    updatedAt: new Date().toISOString()
+  },
+  {
+    id: 'auth-user-3',
+    name: 'Lucas Prado',
+    email: 'lucas@empresa.com.br',
+    role: 'supervisor',
+    status: 'active',
+    avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
+    passwordHash: DEFAULT_PASSWORD_HASH,
+    createdAt: '2026-10-15T08:00:00Z',
+    updatedAt: new Date().toISOString()
+  },
+  {
+    id: 'auth-user-4',
+    name: 'Beatriz Lima',
+    email: 'beatriz@empresa.com.br',
+    role: 'agent',
+    status: 'active',
+    avatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80',
+    passwordHash: DEFAULT_PASSWORD_HASH,
+    createdAt: '2026-10-15T08:00:00Z',
+    updatedAt: new Date().toISOString()
+  }
 ];
 
 const INITIAL_INSTANCES: WhatsAppInstance[] = [
@@ -956,6 +1030,8 @@ class DatabaseService {
           webhooks: this.readJsonRows<WebhookEndpoint>('webhooks'),
           webhookLogs: this.readJsonRows<WebhookLog>('webhook_logs'),
           users: this.readJsonRows<SystemUser>('users'),
+          authUsers: this.readJsonRows<AuthUser>('auth_users'),
+          authSessions: this.readJsonRows<AuthSession>('auth_sessions'),
           apiKeys: this.readJsonRows<ApiKey>('api_keys'),
           logs: this.readJsonRows<SystemLogEntry>('system_logs'),
           products: this.readJsonRows<ProductItem>('products'),
@@ -1021,6 +1097,8 @@ class DatabaseService {
           webhooks: parsed.webhooks || INITIAL_WEBHOOKS,
           webhookLogs: parsed.webhookLogs || [],
           users: parsed.users || INITIAL_USERS,
+          authUsers: parsed.authUsers || INITIAL_AUTH_USERS,
+          authSessions: parsed.authSessions || [],
           apiKeys: parsed.apiKeys || INITIAL_API_KEYS,
           logs: parsed.logs || INITIAL_LOGS,
           products: parsed.products || INITIAL_PRODUCTS,
@@ -1048,6 +1126,8 @@ class DatabaseService {
         webhooks: INITIAL_WEBHOOKS,
         webhookLogs: [],
         users: INITIAL_USERS,
+        authUsers: INITIAL_AUTH_USERS,
+        authSessions: [],
         apiKeys: INITIAL_API_KEYS,
         logs: INITIAL_LOGS,
         products: INITIAL_PRODUCTS,
@@ -1082,6 +1162,8 @@ class DatabaseService {
         DELETE FROM webhooks;
         DELETE FROM webhook_logs;
         DELETE FROM users;
+        DELETE FROM auth_users;
+        DELETE FROM auth_sessions;
         DELETE FROM api_keys;
         DELETE FROM system_logs;
         DELETE FROM products;
@@ -1244,6 +1326,42 @@ class DatabaseService {
       const insUser = this.sqliteDb.prepare(`INSERT INTO users (id, name, email, role, status, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
       for (const u of data.users) {
         insUser.run(u.id, u.name || '', u.email || '', u.role || 'agent', u.status || 'active', JSON.stringify(u));
+      }
+
+      const insAuthUser = this.sqliteDb.prepare(`
+        INSERT INTO auth_users (id, name, email, role, status, avatar, password_hash, last_login_at, data_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const u of data.authUsers) {
+        insAuthUser.run(
+          u.id,
+          u.name || '',
+          u.email || '',
+          u.role || 'agent',
+          u.status || 'active',
+          u.avatar ?? null,
+          u.passwordHash || '',
+          u.lastLoginAt ?? null,
+          JSON.stringify(u),
+          u.createdAt || new Date().toISOString(),
+          u.updatedAt || new Date().toISOString()
+        );
+      }
+
+      const insAuthSession = this.sqliteDb.prepare(`
+        INSERT INTO auth_sessions (id, user_id, token, refresh_token, expires_at, data_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of data.authSessions) {
+        insAuthSession.run(
+          s.id,
+          s.userId,
+          s.token,
+          s.refreshToken,
+          s.expiresAt,
+          JSON.stringify(s),
+          s.createdAt || new Date().toISOString()
+        );
       }
 
       const insKey = this.sqliteDb.prepare(`INSERT INTO api_keys (id, name, prefix, key_masked, data_json) VALUES (?, ?, ?, ?, ?)`);
@@ -1837,6 +1955,139 @@ class DatabaseService {
     return this.data.users;
   }
 
+  // --- Authentication ---
+  getAuthUsers(): AuthUser[] {
+    return this.data.authUsers;
+  }
+
+  getAuthUser(id: string): AuthUser | undefined {
+    return this.data.authUsers.find(u => u.id === id);
+  }
+
+  getAuthUserByEmail(email: string): AuthUser | undefined {
+    return this.data.authUsers.find(u => u.email === email);
+  }
+
+  createAuthUser(data: {
+    name: string;
+    email: string;
+    password: string;
+    role?: UserRole;
+    avatar?: string;
+  }): AuthUser {
+    const user: AuthUser = {
+      id: `auth-user-${Date.now().toString(36)}`,
+      name: data.name,
+      email: data.email,
+      role: data.role || 'agent',
+      status: 'active',
+      avatar: data.avatar,
+      passwordHash: hashPassword(data.password),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    this.data.authUsers.push(user);
+    this.saveData();
+    return user;
+  }
+
+  updateAuthUser(id: string, updates: Partial<AuthUser>): AuthUser | null {
+    const idx = this.data.authUsers.findIndex(u => u.id === id);
+    if (idx === -1) return null;
+    this.data.authUsers[idx] = { ...this.data.authUsers[idx], ...updates, updatedAt: new Date().toISOString() };
+    this.saveData();
+    return this.data.authUsers[idx];
+  }
+
+  verifyPassword(email: string, password: string): AuthUser | null {
+    const user = this.getAuthUserByEmail(email);
+    if (!user || user.status !== 'active') return null;
+    if (!verifyPassword(password, user.passwordHash)) return null;
+    return user;
+  }
+
+  createAuthSession(userId: string, ipAddress?: string, userAgent?: string): AuthSession {
+    const session = this.createAuthSessionNoSave(userId, ipAddress, userAgent);
+    this.saveData();
+    return session;
+  }
+
+  createAuthSessionNoSave(userId: string, ipAddress?: string, userAgent?: string): AuthSession {
+    const token = crypto.randomBytes(32).toString('hex');
+    const refreshToken = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(); // 7 days
+    const session: AuthSession = {
+      id: `auth-session-${Date.now().toString(36)}`,
+      userId,
+      token,
+      refreshToken,
+      expiresAt,
+      createdAt: new Date().toISOString(),
+      ipAddress,
+      userAgent
+    };
+    this.data.authSessions.push(session);
+    return session;
+  }
+
+  getAuthSession(token: string): AuthSession | undefined {
+    return this.data.authSessions.find(s => s.token === token && new Date(s.expiresAt) > new Date());
+  }
+
+  getAuthSessionByRefreshToken(refreshToken: string): AuthSession | undefined {
+    return this.data.authSessions.find(s => s.refreshToken === refreshToken && new Date(s.expiresAt) > new Date());
+  }
+
+  getAuthSessionsByUserId(userId: string): AuthSession[] {
+    return this.data.authSessions.filter(s => s.userId === userId && new Date(s.expiresAt) > new Date());
+  }
+
+  deleteAuthSession(token: string): boolean {
+    const initialLen = this.data.authSessions.length;
+    this.data.authSessions = this.data.authSessions.filter(s => s.token !== token);
+    if (this.data.authSessions.length !== initialLen) {
+      this.saveData();
+      return true;
+    }
+    return false;
+  }
+
+  deleteExpiredAuthSessions(): number {
+    const now = new Date();
+    const initialLen = this.data.authSessions.length;
+    this.data.authSessions = this.data.authSessions.filter(s => new Date(s.expiresAt) > now);
+    const deleted = initialLen - this.data.authSessions.length;
+    if (deleted > 0) this.saveData();
+    return deleted;
+  }
+
+  updateAuthUserLastLogin(userId: string): void {
+    const user = this.data.authUsers.find(u => u.id === userId);
+    if (user) {
+      user.lastLoginAt = new Date().toISOString();
+      this.saveData();
+    }
+  }
+
+  updateAuthUserLastLoginNoSave(userId: string): void {
+    const user = this.data.authUsers.find(u => u.id === userId);
+    if (user) {
+      user.lastLoginAt = new Date().toISOString();
+    }
+  }
+
+  deleteAuthUser(id: string): boolean {
+    const initialLen = this.data.authUsers.length;
+    this.data.authUsers = this.data.authUsers.filter(u => u.id !== id);
+    // Also delete associated sessions
+    this.data.authSessions = this.data.authSessions.filter(s => s.userId !== id);
+    if (this.data.authUsers.length !== initialLen) {
+      this.saveData();
+      return true;
+    }
+    return false;
+  }
+
   getApiKeys(): ApiKey[] {
     return this.data.apiKeys;
   }
@@ -1887,6 +2138,25 @@ class DatabaseService {
     if (this.data.logs.length > 200) this.data.logs.pop();
     this.saveData();
     return log;
+  }
+
+  addLogNoSave(level: 'info' | 'warn' | 'error', module: SystemLogEntry['module'], message: string, details?: any): SystemLogEntry {
+    const log: SystemLogEntry = {
+      id: `log-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 5)}`,
+      level,
+      module,
+      message,
+      details,
+      timestamp: new Date().toISOString()
+    };
+    this.data.logs.unshift(log);
+    if (this.data.logs.length > 200) this.data.logs.pop();
+    return log;
+  }
+
+  // Public method to persist all in-memory changes to SQLite
+  persist(): void {
+    this.saveData();
   }
 
   // --- Analytics ---

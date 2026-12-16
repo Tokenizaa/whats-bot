@@ -23,6 +23,7 @@ import {
   Search,
   Menu,
   X,
+  LogOut,
 } from 'lucide-react';
 import { WhatsAppInstance, Conversation, SystemUser } from '../types';
 import { SafeAvatar } from './SafeMedia';
@@ -57,6 +58,7 @@ interface LayoutProps {
   onOpenNewInstanceModal: () => void;
   onOpenNewLeadModal: () => void;
   onOpenCommandPalette: () => void;
+  onLogout: () => void;
   children: React.ReactNode;
 }
 
@@ -85,6 +87,7 @@ export const Layout: React.FC<LayoutProps> = ({
   onOpenNewInstanceModal,
   onOpenNewLeadModal,
   onOpenCommandPalette,
+  onLogout,
   children,
 }) => {
   const [showUserDropdown, setShowUserDropdown] = useState(false);
@@ -319,6 +322,18 @@ export const Layout: React.FC<LayoutProps> = ({
                   <span className="truncate">{u.name}</span>
                 </button>
               ))}
+              <hr className="border-zinc-800 my-1" />
+              <button
+                type="button"
+                onClick={() => {
+                  onLogout();
+                  setShowUserDropdown(false);
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-left transition-colors text-red-400 hover:bg-zinc-800/60"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sair</span>
+              </button>
             </div>
           )}
         </div>

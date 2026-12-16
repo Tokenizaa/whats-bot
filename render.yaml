@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: whats-bot
+    runtime: node
+    plan: free
+    region: oregon  # or frankfurt, singapore
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      # Optional: Set custom SQLite storage directory (Render persistent disk mount path)
+      - key: SQLITE_STORAGE_DIR
+        value: /var/data/waconnect
+    # Persistent disk for SQLite + Baileys sessions
+    disk:
+      name: waconnect-data
+      mountPath: /var/data
+      sizeGB: 1
