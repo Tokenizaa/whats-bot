@@ -351,7 +351,7 @@ export default function App() {
     setIsCreatingInstance(true);
 
     try {
-      // Verifica se já existe uma instância com esse nome
+      // Verifica se já existe uma instância com esse nome localmente
       const existing = instances.find(i => i.name.toLowerCase() === trimmedName.toLowerCase());
       if (existing) {
         setCreateInstanceError(`Já existe uma instância chamada "${existing.name}".`);
@@ -365,7 +365,26 @@ export default function App() {
       setActiveTab('instances');
       await refreshAll();
     } catch (err: any) {
-      setCreateInstanceError(err.message || 'Falha ao criar instância. Tente novamente.');
+      const message = err.message || 'Falha ao criar instância. Tente novamente.';
+
+      // Se foi timeout, verifica se a instância foi criada no servidor mesmo assim (idempotência)
+      if (message.includes('Tempo limite excedido')) {
+        try {
+          const insts = await api.getInstances();
+          const alreadyExists = insts.find(i => i.name.toLowerCase() === trimmedName.toLowerCase());
+          if (alreadyExists) {
+            setNewInstanceModal(false);
+            setNewInstanceName('');
+            setActiveTab('instances');
+            await refreshAll();
+            return;
+          }
+        } catch {
+          // Ignora erro na verificação de idempotência
+        }
+      }
+
+      setCreateInstanceError(message);
     } finally {
       setIsCreatingInstance(false);
     }
