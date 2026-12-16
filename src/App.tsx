@@ -144,11 +144,13 @@ export default function App() {
       }
 
       // Se não existe nenhum usuário auth, exige setup do primeiro admin
-      const hasUsers = await (async () => {
+      const status = await (async () => {
         try {
-          const usrs = await api.getUsers();
-          return usrs.length > 0;
+          const authStatus = await api.getAuthStatus();
+          return authStatus.needsSetup;
         } catch {
+          // Em caso de erro de rede, não interpretar como ausência de usuários.
+          // Retornar false para não exibir setup incorretamente.
           return false;
         }
       })();
@@ -156,7 +158,7 @@ export default function App() {
       setAuth(prev => ({
         ...prev,
         isLoading: false,
-        needsSetup: !hasUsers
+        needsSetup: status
       }));
     };
     loadAuth();

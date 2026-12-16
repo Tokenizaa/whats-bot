@@ -93,6 +93,10 @@ export const api = {
     });
   },
 
+  async getAuthStatus(): Promise<{ needsSetup: boolean }> {
+    return apiFetch('/api/auth/status');
+  },
+
   async refresh(refreshToken: string): Promise<AuthResponse> {
     return apiFetch('/api/auth/refresh', {
       method: 'POST',

@@ -114,6 +114,22 @@ app.get('/api/events', async (req, res) => {
 });
 
 // ==========================================
+// AUTH STATUS (público - sem autenticação)
+// ==========================================
+// Usado pelo frontend para decidir entre tela de login e setup inicial.
+app.get('/api/auth/status', (req, res) => {
+  try {
+    const needsSetup = !db.hasAnyAuthUser();
+    res.json({ needsSetup });
+  } catch (err: any) {
+    console.error('[Auth] Status error:', err.message);
+    // Em caso de erro, não interpretar como ausência de usuários.
+    // Retornar needsSetup=false para não exibir setup incorretamente.
+    res.status(500).json({ error: 'Erro interno do servidor', code: 'INTERNAL_ERROR' });
+  }
+});
+
+// ==========================================
 // AUTHENTICATION ENDPOINTS (públicos)
 // ==========================================
 
