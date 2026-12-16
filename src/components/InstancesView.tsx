@@ -53,7 +53,7 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
 
   const handleOpenQr = async (inst: WhatsAppInstance) => {
     // Abre a modal imediatamente com indicador de carregamento.
-    // Não exibe QR Code antigo do SQLite.
+    // Limpa o QR anterior antes de abrir para não exibir imagem expirada.
     setActiveQrModal(inst);
     setIsLoadingQr(true);
 
@@ -296,7 +296,7 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
             </div>
 
             <p className="text-xs text-gray-400 mb-2">
-              Fechar este modal <strong>não remove</strong> a instância. O QR Code continua válido até ser escaneado.
+              Fechar este modal <strong>não remove</strong> a instância. O QR Code é temporário — se expirar, gere um novo clicando em "Gerar QR Code".
             </p>
 
             {/* QR Code carregado via SSE: o qrCode vem do estado da instância */}

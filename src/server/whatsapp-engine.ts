@@ -7,7 +7,6 @@ import {
   makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   Browsers,
   proto,
@@ -59,6 +58,9 @@ interface BaileysSession {
   lastPongReceived: Date;
   connectionHealthy: boolean;
   consecutiveFailures: number;
+  // Identificador da tentativa de conexão ativa. Usado para detectar
+  // se a sessão ainda é a tentativa válida antes de resolver o QR.
+  connectionAttemptId: string;
 }
 
 export class WhatsAppEngine implements IWhatsAppProvider {
@@ -315,6 +317,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       return { qrCode: undefined, pairingCode: undefined };
     }
 
+    // Gera identificador único desta tentativa de conexão.
+    const connectionAttemptId = `${instanceId}-${Date.now()}`;
+
     // Cria a promise que será resolvida quando o QR chegar, a conexão abrir, ou houver timeout
     let qrResolve: ((value: { qrCode?: string; pairingCode?: string }) => void) | undefined;
     let qrReject: ((err: Error) => void) | undefined;
@@ -344,9 +349,24 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         fs.mkdirSync(sessionPath, { recursive: true });
       }
 
-      // Get latest Baileys version
-      const { version, isLatest } = await fetchLatestBaileysVersion();
-      console.log(`[Baileys:${instanceId}] Versão: ${version.join('.')}, Latest: ${isLatest}`);
+      // Descarta sessão antiga do Map se existir (ex: restartRequired após leitura do QR).
+      // Isso impede que o socket antigo seja reutilizado com credenciais ou QR expirado.
+      if (existingSession) {
+        console.log(`[Baileys:${instanceId}] Descartando sessão antiga antes de nova tentativa`);
+        try {
+          if (existingSession.pingInterval) clearInterval(existingSession.pingInterval);
+          if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
+          await existingSession.socket.logout?.().catch(() => {});
+        } catch {}
+        this.baileysSessions.delete(instanceId);
+      }
+
+      // Usa a versão padrão do Baileys. Não consulta versão remota a cada conexão
+      // para evitar dependência de rede e incompatibilidade com versões futuras.
+      const version = require('@whiskeysockets/baileys/package.json').version
+        ? require('@whiskeysockets/baileys/package.json').version.split('.').map(Number)
+        : [7, 2, 2];
+      console.log(`[Baileys:${instanceId}] Usando versão do Baileys: ${version.join('.')}`);
 
       // Load auth state from file system (preserva credenciais de sessões já pareadas)
       const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
@@ -408,7 +428,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         lastActivity: new Date(),
         lastPongReceived: new Date(),
         connectionHealthy: false,
-        consecutiveFailures: 0
+        consecutiveFailures: 0,
+        connectionAttemptId
       };
 
       this.baileysSessions.set(instanceId, session);
@@ -416,6 +437,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       // Handle connection updates — única fonte autêntica de QR Code
       socket.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr, isNewLogin } = update;
+
+        // Verifica se esta sessão ainda é a tentativa ativa. Se outra tentativa
+        // assumiu o controle, ignora eventos desta sessão obsoleta.
+        if (session.connectionAttemptId !== connectionAttemptId) {
+          return;
+        }
 
         if (qr) {
           // Real QR Code do Baileys — não é reutilizado, não é estático, não é inventado
@@ -499,7 +526,33 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
           const boomError = lastDisconnect?.error as import('@hapi/boom').Boom<any> | Error | undefined;
           const statusCode = boomError && 'output' in boomError ? boomError.output?.statusCode : undefined;
-          const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.badSession;
+
+          // Tratamento específico de restartRequired: o WhatsApp encerra o socket antigo
+          // após a leitura do QR e exige que a aplicação crie um novo socket com as
+          // credenciais já validadas (que agora incluem o dispositivo pareado).
+          if (statusCode === DisconnectReason.restartRequired) {
+            console.log(`[Baileys:${instanceId}] restartRequired detectado — criando novo socket com credenciais validadas`);
+            db.addLog('info', 'baileys', `restartRequired para "${instance.name}" — reiniciando socket com sessão pareada`);
+
+            // Limpa a sessão antiga do Map para forçar criação de novo socket
+            this.baileysSessions.delete(instanceId);
+
+            // Remove a promise em andamento para permitir nova tentativa
+            this.connectingPromises.delete(instanceId);
+
+            // Aguarda um curto período e inicia nova conexão (sem QR, credenciais já são válidas)
+            setTimeout(() => {
+              this.connectBaileys(instanceId).catch(err => {
+                console.error(`[Baileys:${instanceId}] Falha no restart após restartRequired:`, err);
+                db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
+                this.broadcast('instance.updated', { instanceId, status: 'error' });
+              });
+            }, 1000);
+
+            return;
+          }
+
+          const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.badSession && statusCode !== DisconnectReason.restartRequired;
 
           if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
             // Sessão inválida, limpa credenciais e exige novo QR

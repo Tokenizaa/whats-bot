@@ -240,7 +240,8 @@ export default function App() {
 
     let eventSource: EventSource | null = null;
     try {
-      eventSource = new EventSource('/api/events');
+      const token = auth.accessToken || '';
+      eventSource = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
       eventSource.onmessage = (event) => {
         try {
           const parsed = JSON.parse(event.data);

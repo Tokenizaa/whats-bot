@@ -12,7 +12,8 @@ import {
   hashPassword,
   verifyPassword,
   generateAccessToken,
-  generateRefreshToken
+  generateRefreshToken,
+  verifyToken
 } from './src/server/auth';
 import { AuthUser, LoginRequest, RegisterRequest, AuthResponse, UserRole } from './src/types';
 
@@ -59,7 +60,36 @@ app.use((req, res, next) => {
 // ==========================================
 // REAL-TIME SERVER-SENT EVENTS (SSE)
 // ==========================================
-app.get('/api/events', requireAuth(), (req, res) => {
+app.get('/api/events', async (req, res) => {
+  // O EventSource nativo do navegador não suporta headers customizados.
+  // O token de autenticação é passado via query string (?token=xxx).
+  // Não logar o token para evitar vazamento em logs.
+  const token = typeof req.query.token === 'string' ? req.query.token : undefined;
+
+  if (!token) {
+    return res.status(401).json({ error: 'Não autenticado', code: 'UNAUTHORIZED' });
+  }
+
+  // Valida o token JWT usando verifyToken do auth.ts
+  const payload = verifyToken(token);
+  if (!payload) {
+    return res.status(401).json({ error: 'Token inválido ou expirado', code: 'UNAUTHORIZED' });
+  }
+
+  const user = db.getAuthUser(payload.sub);
+  if (!user || user.status !== 'active') {
+    return res.status(401).json({ error: 'Usuário inválido', code: 'UNAUTHORIZED' });
+  }
+
+  // Busca sessão ativa para o usuário
+  const sessions = db.getAuthSessionsByUserId(payload.sub);
+  const session = sessions.find(s => new Date(s.expiresAt) > new Date());
+  if (!session) {
+    return res.status(401).json({ error: 'Sessão expirada', code: 'UNAUTHORIZED' });
+  }
+
+  (req as any).auth = { user, session };
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
