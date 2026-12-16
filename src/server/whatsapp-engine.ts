@@ -294,12 +294,21 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const instance = db.getInstance(instanceId);
     if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
 
+    // Se já está conectada, com QR pendente ou conectando, não inicia novo socket
+    if (instance.status === 'connected' || instance.status === 'qrcode' || instance.status === 'connecting') {
+      const existing = this.baileysSessions.get(instanceId);
+      return {
+        qrCode: existing?.qrCode ?? instance.qrCode,
+        pairingCode: existing?.pairingCode ?? instance.pairingCode
+      };
+    }
+
     const sessionPath = path.join(this.sessionsDir, instanceId);
     if (!fs.existsSync(sessionPath)) {
       fs.mkdirSync(sessionPath, { recursive: true });
     }
 
-    // Check if already connecting/connected
+    // Check if already connecting/connected (in-memory session)
     const existing = this.baileysSessions.get(instanceId);
     if (existing && (existing.isConnected || existing.qrCode)) {
       return { qrCode: existing.qrCode, pairingCode: existing.pairingCode };

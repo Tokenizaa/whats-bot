@@ -363,7 +363,10 @@ export default function App() {
       setNewInstanceModal(false);
       setNewInstanceName('');
       setActiveTab('instances');
-      await refreshAll();
+
+      // Atualiza a listagem de forma não-bloqueante: o botão já foi liberado
+      // pelo finally abaixo, não depende do refreshAll terminar.
+      void refreshAll();
     } catch (err: any) {
       const message = err.message || 'Falha ao criar instância. Tente novamente.';
 
@@ -376,7 +379,7 @@ export default function App() {
             setNewInstanceModal(false);
             setNewInstanceName('');
             setActiveTab('instances');
-            await refreshAll();
+            void refreshAll();
             return;
           }
         } catch {

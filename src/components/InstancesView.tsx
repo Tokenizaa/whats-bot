@@ -42,12 +42,15 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
   onRefresh
 }) => {
   const [activeQrModal, setActiveQrModal] = useState<WhatsAppInstance | null>(null);
-  const [qrCodeData, setQrCodeData] = useState<{ qrCode?: string; pairingCode?: string } | null>(null);
   const [isLoadingQr, setIsLoadingQr] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [refreshInterval, setRefreshInterval] = useState<NodeJS.Timeout | null>(null);
 
   const connectedCount = instances.filter(i => i.status === 'connected').length;
+
+  // Instância ativa no modal QR (atualizada pelo SSE via refreshAll)
+  const liveInstance = activeQrModal ? instances.find(i => i.id === activeQrModal.id) : undefined;
+  const liveQrCode = liveInstance?.qrCode;
 
   // Atualiza a lista periodicamente para refletir estados reais do backend (QR, conectado, erro)
   useEffect(() => {
@@ -64,11 +67,13 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
     setActiveQrModal(inst);
     setIsLoadingQr(true);
     try {
-      const res = await api.connectInstance(inst.id);
-      setQrCodeData(res);
-      onRefresh();
+      // Inicia a conexão Baileys (cria o socket, gera o QR Code assincronamente).
+      // O QR Code chega pelo evento connection.update e é entregue via SSE;
+      // o modal lê o qrCode da instância ativa no estado `instances` (atualizado
+      // pelo refreshAll do SSE), não da resposta síncrona desta chamada.
+      await api.connectInstance(inst.id);
     } catch (err) {
-      console.error('Error getting QR code:', err);
+      console.error('Error starting Baileys connection:', err);
     } finally {
       setIsLoadingQr(false);
     }
@@ -78,7 +83,6 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
     try {
       await api.confirmPairing(instId);
       setActiveQrModal(null);
-      setQrCodeData(null);
       onRefresh();
     } catch (err) {
       // Ainda aguardando QR — mantém o modal aberto
@@ -294,7 +298,6 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
               <button
                 onClick={() => {
                   setActiveQrModal(null);
-                  setQrCodeData(null);
                 }}
                 className="text-gray-400 hover:text-white"
               >
@@ -306,16 +309,17 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
               Fechar este modal <strong>não remove</strong> a instância. O QR Code continua válido até ser escaneado.
             </p>
 
-            {isLoadingQr ? (
+            {/* QR Code carregado via SSE: o qrCode vem do estado da instância */}
+            {(!liveInstance || liveQrCode === undefined) && liveInstance ? (
               <div className="py-12 text-center text-gray-400 space-y-2">
                 <div className="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
                 <p className="text-xs">Gerando QR Code Baileys...</p>
               </div>
-            ) : qrCodeData?.qrCode ? (
+            ) : liveQrCode ? (
               <div className="space-y-4 text-center">
                 <div className="p-4 bg-white rounded-2xl inline-block shadow-2xl mx-auto ring-4 ring-indigo-500/20">
                   <img
-                    src={qrCodeData.qrCode}
+                    src={liveQrCode}
                     alt="WhatsApp QR Code"
                     className="w-56 h-56 mx-auto object-contain"
                   />
@@ -326,15 +330,15 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
                   <p className="text-[10px] text-gray-500">WhatsApp &gt; Configurados &gt; Aparelhos conectados &gt; Conectar aparelho</p>
                 </div>
 
-                {qrCodeData.pairingCode && (
+                {liveInstance?.pairingCode && (
                   <div className="p-3 bg-[#0F172A] border border-[#1E293B] rounded-xl flex items-center justify-between text-xs">
                     <div className="text-left">
                       <span className="text-[10px] text-gray-400 block">Código de pareamento:</span>
-                      <strong className="text-indigo-400 font-mono text-sm tracking-wider">{qrCodeData.pairingCode}</strong>
+                      <strong className="text-indigo-400 font-mono text-sm tracking-wider">{liveInstance.pairingCode}</strong>
                     </div>
                     <button
                       onClick={() => {
-                        navigator.clipboard.writeText(qrCodeData.pairingCode || '');
+                        navigator.clipboard.writeText(liveInstance.pairingCode || '');
                         setCopiedCode(true);
                         setTimeout(() => setCopiedCode(false), 2000);
                       }}
