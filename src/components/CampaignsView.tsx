@@ -1,25 +1,21 @@
 import React, { useState } from 'react';
-import { 
-  Send, 
-  Plus, 
-  Play, 
-  Calendar, 
-  Tag, 
-  CheckCircle2, 
-  AlertCircle, 
-  Clock, 
-  Users, 
-  BarChart2, 
+import {
+  Send,
+  Plus,
+  Play,
+  Tag,
+  AlertCircle,
+  Clock,
+  Users,
+  TrendingUp,
   X,
-  FileCheck2,
-  TrendingUp
+  Phone
 } from 'lucide-react';
-import { Campaign, WhatsAppTemplate, WhatsAppInstance, Pipeline } from '../types';
+import { Campaign, WhatsAppInstance, Pipeline } from '../types';
 import { api } from '../services/api';
 
 interface CampaignsViewProps {
   campaigns: Campaign[];
-  templates: WhatsAppTemplate[];
   instances: WhatsAppInstance[];
   pipeline: Pipeline;
   onRefresh: () => void;
@@ -27,37 +23,39 @@ interface CampaignsViewProps {
 
 export const CampaignsView: React.FC<CampaignsViewProps> = ({
   campaigns,
-  templates,
   instances,
   pipeline,
   onRefresh
 }) => {
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [name, setName] = useState('');
-  const [templateId, setTemplateId] = useState(templates[0]?.id || '');
-  const [instanceId, setInstanceId] = useState(instances.find(i => i.provider === 'cloud_api')?.id || instances[0]?.id || '');
+  const [message, setMessage] = useState('');
+  const [instanceId, setInstanceId] = useState(instances[0]?.id || '');
   const [selectedTag, setSelectedTag] = useState('');
   const [selectedStageId, setSelectedStageId] = useState('all');
-  const [scheduledFor, setScheduledFor] = useState('');
   const [isStartingId, setIsStartingId] = useState<string | null>(null);
 
-  const approvedTemplates = templates.filter(t => t.status === 'APPROVED');
+  const connectedInstances = instances.filter(i => i.status === 'connected');
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || !templateId || !instanceId) return;
+    if (!name || !message || !instanceId) return;
+
+    // Conta contatos opt-in para o público alvo
+    const contacts = await api.getContacts();
+    const audienceCount = contacts.filter(c => c.optInStatus === 'OPT_IN').length;
 
     await api.createCampaign({
       name,
-      templateId,
+      message,
       instanceId,
       targetTags: selectedTag ? [selectedTag] : ['Todos os Leads'],
-      targetStageId: selectedStageId === 'all' ? undefined : selectedStageId,
-      scheduledFor: scheduledFor || new Date().toISOString()
+      audienceCount
     });
 
     setNewModalOpen(false);
     setName('');
+    setMessage('');
     onRefresh();
   };
 
@@ -80,29 +78,49 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
         <div>
           <div className="flex items-center space-x-2 text-indigo-400 text-xs font-semibold uppercase tracking-wider mb-1">
             <Send className="w-3.5 h-3.5" />
-            <span>Disparos em Massa & Drip Campaigns</span>
+            <span>Campanhas Baileys</span>
           </div>
-          <h1 className="text-xl font-bold text-white tracking-tight">Campanhas Empresariais com Templates Meta</h1>
+          <h1 className="text-xl font-bold text-white tracking-tight">Campanhas de Disparo</h1>
           <p className="text-xs text-gray-400 mt-0.5">
-            Dispare templates oficiais aprovados para bases segmentadas por tags e etapas do CRM Kanban com respeito às regras de opt-in e limites de envio.
+            Disparos de mensagens em massa para contatos com opt-in, enviados pelas instâncias Baileys conectadas.
           </p>
         </div>
 
-        <button
-          onClick={() => {
-            if (approvedTemplates.length > 0) setTemplateId(approvedTemplates[0].id);
-            setNewModalOpen(true);
-          }}
-          className="flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow transition"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Nova Campanha</span>
-        </button>
+        {connectedInstances.length > 0 ? (
+          <button
+            onClick={() => setNewModalOpen(true)}
+            className="flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow transition"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Nova Campanha</span>
+          </button>
+        ) : (
+          <button
+            disabled
+            className="flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-[#1E293B] text-gray-500 text-xs font-semibold"
+          >
+            <Phone className="w-3.5 h-3.5" />
+            <span>Sem instâncias conectadas</span>
+          </button>
+        )}
       </div>
+
+      {connectedInstances.length === 0 && (
+        <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-6 text-center">
+          <div className="w-10 h-10 rounded-full bg-rose-500/20 text-rose-400 flex items-center justify-center mx-auto mb-3">
+            <Phone className="w-5 h-5" />
+          </div>
+          <h3 className="text-sm font-bold text-white mb-1">Nenhuma instância Baileys conectada</h3>
+          <p className="text-xs text-gray-400 mb-4">
+            Crie e conecte uma instância na aba <strong>Conexões WhatsApp</strong> antes de disparar campanhas.
+          </p>
+        </div>
+      )}
 
       {/* Campaigns Grid */}
       <div className="space-y-4">
         {campaigns.map(camp => {
+          const inst = instances.find(i => i.id === camp.instanceId);
           const isRunning = camp.status === 'running';
           const isCompleted = camp.status === 'completed';
           const deliveryRate = camp.sentCount > 0 ? Math.round((camp.deliveredCount / camp.sentCount) * 100) : 0;
@@ -129,11 +147,14 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   </div>
 
                   <p className="text-xs text-gray-400">
-                    Template: <strong className="text-indigo-400 font-mono">{camp.templateName}</strong> • Instância: {camp.instanceId}
+                    Instância: <strong className="text-indigo-400 font-mono">{inst?.name || camp.instanceId}</strong>
+                  </p>
+                  <p className="text-xs text-gray-400 truncate max-w-xs">
+                    "{camp.message}"
                   </p>
                 </div>
 
-                {camp.status !== 'completed' && (
+                {camp.status !== 'completed' && connectedInstances.length > 0 && (
                   <button
                     onClick={() => handleStartCampaign(camp.id)}
                     disabled={isStartingId === camp.id || isRunning}
@@ -210,16 +231,15 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-gray-400 mb-1">Template Oficial Meta Aprovado *</label>
-                  <select
-                    value={templateId}
-                    onChange={e => setTemplateId(e.target.value)}
+                  <label className="block text-gray-400 mb-1">Mensagem *</label>
+                  <textarea
+                    required
+                    value={message}
+                    onChange={e => setMessage(e.target.value)}
+                    rows={3}
+                    placeholder="Ex: Olá {{nome}}, temos uma oferta especial para você!"
                     className="w-full bg-[#1E293B] border border-[#334155] rounded-lg px-3 py-2 text-white"
-                  >
-                    {approvedTemplates.map(t => (
-                      <option key={t.id} value={t.id}>{t.name} ({t.category})</option>
-                    ))}
-                  </select>
+                  />
                 </div>
 
                 <div>
@@ -229,9 +249,9 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     onChange={e => setInstanceId(e.target.value)}
                     className="w-full bg-[#1E293B] border border-[#334155] rounded-lg px-3 py-2 text-white"
                   >
-                    {instances.map(inst => (
+                    {connectedInstances.map(inst => (
                       <option key={inst.id} value={inst.id}>
-                        {inst.name} ({inst.provider === 'cloud_api' ? 'Meta Cloud API Oficial' : 'Baileys Web'})
+                        {inst.name} ({inst.phone ? `+${inst.phone}` : 'sem número'})
                       </option>
                     ))}
                   </select>
@@ -268,7 +288,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
 
             <div className="p-3 rounded-xl bg-[#0F172A] border border-[#1E293B] text-[11px] text-gray-400">
               <span className="text-emerald-400 font-semibold block mb-0.5">Conformidade com Opt-in:</span>
-              Apenas contatos com consentimento explícito registrado (Opt-in) receberão os disparos da campanha.
+              Apenas contatos com consentimento explícito registrado (Opt-in) receberão os disparos da campanha. O disparo é feito pela instância Baileys selecionada.
             </div>
 
             <div className="flex items-center justify-end space-x-2 pt-2 border-t border-[#1E293B]">

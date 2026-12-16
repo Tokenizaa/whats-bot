@@ -1,18 +1,13 @@
-export type WhatsAppProviderType = 'baileys' | 'cloud_api';
-export type InstanceStatus = 'connected' | 'connecting' | 'qrcode' | 'disconnected';
-export type PhoneQualityRating = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
-export type MessagingLimitTier = 'TIER_50' | 'TIER_1K' | 'TIER_10K' | 'TIER_100K' | 'UNLIMITED';
+export type WhatsAppProviderType = 'baileys';
 
-export interface BusinessProfile {
-  name: string;
-  description?: string;
-  category?: string;
-  address?: string;
-  email?: string;
-  website?: string;
-  businessHours?: string;
-  profilePictureUrl?: string;
-}
+export type InstanceStatus =
+  | 'disconnected'      // Não conectado
+  | 'connecting'        // Conectando (iniciando socket Baileys)
+  | 'autenticando'      // Autenticando (QR exibido, aguardando scan do WhatsApp)
+  | 'qrcode'            // Aguardando leitura do QR Code
+  | 'connected'         // Conectado (confirmação efetiva do Baileys)
+  | 'reconnecting'      // Reconectando após queda de conexão
+  | 'error';            // Falha na conexão
 
 export interface WhatsAppInstance {
   id: string;
@@ -30,29 +25,19 @@ export interface WhatsAppInstance {
   updatedAt: string;
   messagesSent: number;
   messagesReceived: number;
-  // Cloud API specific fields
-  wabaId?: string;
-  phoneNumberId?: string;
-  businessAccountId?: string;
-  accessTokenMasked?: string;
-  qualityRating?: PhoneQualityRating;
-  messagingLimit?: MessagingLimitTier;
-  verifiedName?: string;
-  isOfficialVerified?: boolean;
-  businessProfile?: BusinessProfile;
+  lastConnectedAt?: string;
+  failureReason?: string;
 }
 
-export type MessageType = 
-  | 'text' 
-  | 'image' 
-  | 'video' 
-  | 'audio' 
-  | 'document' 
+export type MessageType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'document'
   | 'location'
   | 'interactive'
-  | 'template'
-  | 'product'
-  | 'flow';
+  | 'product';
 
 export type MessageStatus = 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
 
@@ -96,12 +81,6 @@ export interface ChatMessage {
     buttons?: InteractiveButton[];
     sections?: InteractiveListSection[];
   };
-  templateData?: {
-    templateId: string;
-    templateName: string;
-    language: string;
-    parameters: string[];
-  };
   productData?: {
     productId: string;
     title: string;
@@ -109,12 +88,6 @@ export interface ChatMessage {
     currency: string;
     imageUrl?: string;
     description?: string;
-  };
-  flowData?: {
-    flowId: string;
-    flowName: string;
-    ctaText: string;
-    responsePayload?: Record<string, any>;
   };
 }
 
@@ -205,19 +178,16 @@ export type AutomationTrigger =
   | 'lead_created'
   | 'lead_stage_changed'
   | 'no_response_timeout'
-  | 'webhook_received'
-  | 'flow_completed';
+  | 'webhook_received';
 
-export type AutomationAction = 
+export type AutomationAction =
   | 'send_message'
-  | 'send_template'
   | 'send_interactive'
   | 'add_tag'
   | 'create_lead'
   | 'move_lead'
   | 'assign_agent'
-  | 'trigger_webhook'
-  | 'trigger_ai_agent';
+  | 'trigger_webhook';
 
 export interface AutomationRule {
   id: string;
@@ -229,7 +199,6 @@ export interface AutomationRule {
     keyword?: string;
     stageId?: string;
     instanceId?: string;
-    flowId?: string;
   };
   condition?: {
     hasTag?: string;
@@ -262,8 +231,7 @@ export interface ChatbotConfig {
     key: string;
     title: string;
     response: string;
-    action?: 'human_transfer' | 'create_lead' | 'send_media' | 'send_flow';
-    flowId?: string;
+    action?: 'human_transfer' | 'create_lead' | 'send_media';
   }[];
 }
 
@@ -314,7 +282,7 @@ export interface ApiKey {
 export interface SystemLogEntry {
   id: string;
   level: 'info' | 'warn' | 'error';
-  module: 'baileys' | 'cloud_api' | 'webhook' | 'crm' | 'auth' | 'automation' | 'ai' | 'campaign';
+  module: 'baileys' | 'webhook' | 'crm' | 'auth' | 'automation' | 'ai' | 'campaign';
   message: string;
   details?: any;
   timestamp: string;
@@ -335,6 +303,7 @@ export interface AuthUser {
   lastLoginAt?: string;
   createdAt: string;
   updatedAt: string;
+  mustChangePassword?: boolean;
 }
 
 export interface AuthSession {
@@ -394,8 +363,6 @@ export interface AnalyticsSummary {
   totalPipelineValue: number;
   totalContacts: number;
   connectedInstances: number;
-  cloudApiInstances: number;
-  baileysInstances: number;
   todaySent: number;
   todayReceived: number;
   conversionRate: number;
@@ -421,60 +388,10 @@ export interface ProductItem {
   retailerId: string;
 }
 
-export type TemplateCategory = 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
-export type TemplateStatus = 'APPROVED' | 'PENDING' | 'REJECTED';
-
-export interface TemplateComponent {
-  type: 'HEADER' | 'BODY' | 'FOOTER' | 'BUTTONS';
-  format?: 'TEXT' | 'IMAGE' | 'DOCUMENT' | 'VIDEO';
-  text?: string;
-  exampleUrl?: string;
-  buttons?: {
-    type: 'QUICK_REPLY' | 'URL' | 'PHONE_NUMBER';
-    text: string;
-    url?: string;
-    phoneNumber?: string;
-  }[];
-}
-
-export interface WhatsAppTemplate {
-  id: string;
-  name: string;
-  category: TemplateCategory;
-  language: string;
-  status: TemplateStatus;
-  components: TemplateComponent[];
-  qualityRating: 'HIGH' | 'MEDIUM' | 'LOW';
-  rejectionReason?: string;
-  lastUpdated: string;
-}
-
-export interface FlowScreenField {
-  id: string;
-  label: string;
-  type: 'text' | 'email' | 'phone' | 'dropdown' | 'date' | 'radio';
-  required: boolean;
-  options?: string[];
-  placeholder?: string;
-}
-
-export interface WhatsAppFlow {
-  id: string;
-  name: string;
-  category: 'lead_generation' | 'appointment' | 'survey' | 'support' | 'custom';
-  status: 'DRAFT' | 'PUBLISHED';
-  ctaText: string;
-  title: string;
-  description: string;
-  fields: FlowScreenField[];
-  createdAt: string;
-}
-
 export interface Campaign {
   id: string;
   name: string;
-  templateId: string;
-  templateName: string;
+  message: string;
   instanceId: string;
   status: 'draft' | 'scheduled' | 'running' | 'completed' | 'cancelled';
   audienceCount: number;
@@ -483,38 +400,8 @@ export interface Campaign {
   readCount: number;
   failedCount: number;
   targetTags: string[];
-  targetStageId?: string;
-  scheduledFor?: string;
   createdAt: string;
-}
-
-// ==========================================
-// WABA PHONE NUMBERS & BAILEYS PROFILE MGMT
-// ==========================================
-
-export type WabaPhoneStatus = 'active' | 'inactive';
-export type InboundCapabilityStatus = 'enabled' | 'disabled' | 'restricted';
-
-export interface WabaPhoneNumber {
-  id: string;
-  wabaId: string;
-  phoneNumberId: string;
-  displayPhoneNumber: string;
-  verifiedName: string;
-  status: WabaPhoneStatus;
-  inboundCapable: boolean;
-  inboundStatus: InboundCapabilityStatus;
-  inboundWebhookUrl?: string;
-  throughputLimit: string;
-  qualityRating: PhoneQualityRating;
-  messagingLimit: MessagingLimitTier;
-  linkedBaileysInstanceId?: string;
-  profileName: string;
-  profilePicUrl: string;
-  profileDescription: string;
-  lastBaileysSyncAt?: string;
-  createdAt: string;
-  updatedAt: string;
+  updatedAt?: string;
 }
 
 // ==========================================

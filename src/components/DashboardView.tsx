@@ -15,13 +15,12 @@ type ChartSeries = 'both' | 'sent' | 'received';
 
 const MODULE_LABELS: Record<string, string> = {
   baileys: 'Baileys',
-  cloud_api: 'Cloud API',
   campaign: 'Campanha',
   automation: 'Automação',
   webhook: 'Webhook',
   crm: 'CRM',
   auth: 'Acesso',
-  ai: 'IA',
+  ai: 'IA'
 };
 
 export const DashboardView: React.FC<DashboardViewProps> = ({

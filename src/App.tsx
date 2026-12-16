@@ -13,12 +13,8 @@ import { UsersView } from './components/UsersView';
 import { LogsView } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
 import { CatalogView } from './components/CatalogView';
-import { TemplatesView } from './components/TemplatesView';
-import { FlowsView } from './components/FlowsView';
 import { CampaignsView } from './components/CampaignsView';
-import { BusinessProfileView } from './components/BusinessProfileView';
 import { CommandPalette } from './components/CommandPalette';
-import { LOCAL_ASSETS } from './components/SafeMedia';
 import { api, setAuthTokenGetter } from './services/api';
 import {
   WhatsAppInstance,
@@ -32,12 +28,10 @@ import {
   SystemLogEntry,
   SystemUser,
   ProductItem,
-  WhatsAppTemplate,
-  WhatsAppFlow,
   Campaign,
   AuthResponse
 } from './types';
-import { X, Smartphone, DollarSign, ShieldCheck, Lock, AlertCircle } from 'lucide-react';
+import { X, Smartphone, DollarSign, ShieldCheck, Lock, AlertCircle, Plus, UserCog } from 'lucide-react';
 
 const AUTH_STORAGE_KEY = 'waconnect_auth';
 
@@ -47,6 +41,7 @@ interface AuthState {
   refreshToken: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  needsSetup: boolean;
 }
 
 export default function App() {
@@ -55,7 +50,8 @@ export default function App() {
     accessToken: null,
     refreshToken: null,
     isAuthenticated: false,
-    isLoading: true
+    isLoading: true,
+    needsSetup: false
   });
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
@@ -72,16 +68,11 @@ export default function App() {
   const [logs, setLogs] = useState<SystemLogEntry[]>([]);
   const [users, setUsers] = useState<SystemUser[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
-  const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
-  const [flows, setFlows] = useState<WhatsAppFlow[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
 
   // Global Modals
   const [newInstanceModal, setNewInstanceModal] = useState(false);
   const [newInstanceName, setNewInstanceName] = useState('');
-  const [newProviderType, setNewProviderType] = useState<'baileys' | 'cloud_api'>('baileys');
-  const [newWabaId, setNewWabaId] = useState('');
-  const [newPhoneId, setNewPhoneId] = useState('');
 
   const [newLeadModal, setNewLeadModal] = useState(false);
   const [newLeadTitle, setNewLeadTitle] = useState('');
@@ -92,6 +83,13 @@ export default function App() {
   const [newLeadCompany, setNewLeadCompany] = useState('');
   const [newLeadPriority, setNewLeadPriority] = useState<Lead['priority']>('medium');
   const [newLeadProductId, setNewLeadProductId] = useState('');
+
+  // Setup primeiro administrador
+  const [setupModalOpen, setSetupModalOpen] = useState(false);
+  const [setupName, setSetupName] = useState('');
+  const [setupEmail, setSetupEmail] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupError, setSetupError] = useState('');
 
   // Login Form State
   const [loginEmail, setLoginEmail] = useState('');
@@ -106,7 +104,7 @@ export default function App() {
 
   // Load auth from localStorage on init
   useEffect(() => {
-    const loadAuth = () => {
+    const loadAuth = async () => {
       try {
         const stored = localStorage.getItem(AUTH_STORAGE_KEY);
         if (stored) {
@@ -117,7 +115,8 @@ export default function App() {
               accessToken: parsed.accessToken,
               refreshToken: parsed.refreshToken,
               isAuthenticated: true,
-              isLoading: false
+              isLoading: false,
+              needsSetup: false
             });
             return;
           }
@@ -125,7 +124,38 @@ export default function App() {
       } catch (e) {
         console.warn('Failed to load auth from storage:', e);
       }
-      setAuth(prev => ({ ...prev, isLoading: false }));
+
+      // Verifica se já existe algum usuário de autenticação cadastrado
+      try {
+        const me = await api.getMe();
+        setAuth({
+          user: me.user,
+          accessToken: auth.accessToken,
+          refreshToken: auth.refreshToken,
+          isAuthenticated: true,
+          isLoading: false,
+          needsSetup: false
+        });
+        return;
+      } catch {
+        // Sem sessão válida
+      }
+
+      // Se não existe nenhum usuário auth, exige setup do primeiro admin
+      const hasUsers = await (async () => {
+        try {
+          const usrs = await api.getUsers();
+          return usrs.length > 0;
+        } catch {
+          return false;
+        }
+      })();
+
+      setAuth(prev => ({
+        ...prev,
+        isLoading: false,
+        needsSetup: !hasUsers
+      }));
     };
     loadAuth();
   }, []);
@@ -160,8 +190,6 @@ export default function App() {
         lgs,
         usrs,
         prods,
-        tpls,
-        flws,
         camps
       ] = await Promise.all([
         api.getInstances(),
@@ -175,8 +203,6 @@ export default function App() {
         api.getLogs(),
         api.getUsers(),
         api.getProducts(),
-        api.getTemplates(),
-        api.getFlows(),
         api.getCampaigns()
       ]);
 
@@ -191,12 +217,9 @@ export default function App() {
       setLogs(lgs);
       setUsers(usrs);
       setProducts(prods);
-      setTemplates(tpls);
-      setFlows(flws);
       setCampaigns(camps);
     } catch (err) {
       console.error('[App] Failed to load data:', err);
-      // If 401, logout
       if (err instanceof Error && err.message.includes('401')) {
         handleLogout();
       }
@@ -204,14 +227,14 @@ export default function App() {
   }, [auth.isAuthenticated]);
 
   useEffect(() => {
-    if (auth.isAuthenticated) {
+    if (auth.isAuthenticated && !auth.needsSetup) {
       refreshAll();
     }
-  }, [auth.isAuthenticated, refreshAll]);
+  }, [auth.isAuthenticated, auth.needsSetup, refreshAll]);
 
   // Server-Sent Events (SSE) live updates
   useEffect(() => {
-    if (!auth.isAuthenticated) return;
+    if (!auth.isAuthenticated || auth.needsSetup) return;
 
     let eventSource: EventSource | null = null;
     try {
@@ -233,7 +256,38 @@ export default function App() {
     return () => {
       if (eventSource) eventSource.close();
     };
-  }, [auth.isAuthenticated, refreshAll]);
+  }, [auth.isAuthenticated, auth.needsSetup, refreshAll]);
+
+  const handleSetupFirstAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSetupError('');
+
+    try {
+      const result = await api.setupFirstAdmin({
+        name: setupName,
+        email: setupEmail,
+        password: setupPassword
+      });
+
+      setSetupModalOpen(false);
+      setSetupName('');
+      setSetupEmail('');
+      setSetupPassword('');
+
+      // Fazer login automático após setup
+      const loginResult = await api.login({ email: setupEmail, password: setupPassword });
+      setAuth({
+        user: loginResult.user,
+        accessToken: loginResult.accessToken,
+        refreshToken: loginResult.refreshToken,
+        isAuthenticated: true,
+        isLoading: false,
+        needsSetup: false
+      });
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : 'Erro ao configurar administrador');
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -248,7 +302,8 @@ export default function App() {
         accessToken: response.accessToken,
         refreshToken: response.refreshToken,
         isAuthenticated: true,
-        isLoading: false
+        isLoading: false,
+        needsSetup: false
       });
 
       setLoginEmail('');
@@ -272,7 +327,8 @@ export default function App() {
       accessToken: null,
       refreshToken: null,
       isAuthenticated: false,
-      isLoading: false
+      isLoading: false,
+      needsSetup: false
     });
     setActiveTab('dashboard');
   };
@@ -281,24 +337,10 @@ export default function App() {
     e.preventDefault();
     if (!newInstanceName) return;
 
-    if (newProviderType === 'cloud_api') {
-      await api.setupMetaWaba({
-        name: newInstanceName,
-        wabaId: newWabaId,
-        phoneNumberId: newPhoneId,
-        phone: '551130908800'
-      });
-    } else {
-      await api.createInstance({
-        name: newInstanceName,
-        provider: 'baileys'
-      });
-    }
+    await api.createInstance({ name: newInstanceName });
 
     setNewInstanceModal(false);
     setNewInstanceName('');
-    setNewWabaId('');
-    setNewPhoneId('');
     setActiveTab('instances');
     refreshAll();
   };
@@ -374,6 +416,94 @@ export default function App() {
         <div className="text-center">
           <div className="animate-spin rounded-full h-12 w-12 border-4 border-blue-600 border-t-transparent mx-auto mb-4"></div>
           <p className="text-gray-600">Carregando...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Se não há nenhum usuário cadastrado, exige setup do primeiro administrador
+  if (auth.needsSetup) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50 px-4">
+        <div className="w-full max-w-md">
+          <div className="bg-white rounded-2xl shadow-xl p-8">
+            <div className="text-center mb-8">
+              <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-emerald-600 mb-4">
+                <UserCog className="w-8 h-8 text-white" />
+              </div>
+              <h1 className="text-2xl font-bold text-gray-900">Configuração Inicial</h1>
+              <p className="text-gray-500 mt-1">Crie o primeiro administrador do sistema</p>
+            </div>
+
+            <form onSubmit={handleSetupFirstAdmin} className="space-y-5">
+              {setupError && (
+                <div className="flex items-center gap-2 p-3 bg-red-50 text-red-600 rounded-lg text-sm">
+                  <AlertCircle className="w-5 h-5 flex-shrink-0" />
+                  <span>{setupError}</span>
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="name" className="block text-sm font-medium text-gray-700 mb-1">
+                  Nome completo
+                </label>
+                <input
+                  id="name"
+                  type="text"
+                  value={setupName}
+                  onChange={(e) => setSetupName(e.target.value)}
+                  required
+                  autoComplete="name"
+                  className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition-colors"
+                  placeholder="Ex: Carlos Silveira"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="email" className="block text-sm font-medium text-gray-700 mb-1">
+                  Email
+                </label>
+                <input
+                  id="email"
+                  type="email"
+                  value={setupEmail}
+                  onChange={(e) => setSetupEmail(e.target.value)}
+                  required
+                  autoComplete="email"
+                  className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition-colors"
+                  placeholder="seu@empresa.com.br"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="password" className="block text-sm font-medium text-gray-700 mb-1">
+                  Senha (mínimo 8 caracteres, maiúscula, minúscula e número)
+                </label>
+                <input
+                  id="password"
+                  type="password"
+                  value={setupPassword}
+                  onChange={(e) => setSetupPassword(e.target.value)}
+                  required
+                  autoComplete="new-password"
+                  className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition-colors"
+                  placeholder="••••••••"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-3 bg-emerald-600 text-white font-medium rounded-lg hover:bg-emerald-700 focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2 transition-colors flex items-center justify-center gap-2"
+              >
+                <ShieldCheck className="w-5 h-5" />
+                <span>Criar Administrador</span>
+              </button>
+            </form>
+
+            <p className="text-center text-gray-400 text-sm mt-6">
+              WA Connect v3.2.0 &copy; 2026
+            </p>
+          </div>
         </div>
       </div>
     );
@@ -455,19 +585,10 @@ export default function App() {
               </button>
             </form>
 
-            <div className="mt-6 p-4 bg-gray-50 rounded-lg text-xs text-gray-500 space-y-1">
-              <p><strong>Usuários de teste:</strong></p>
-              <p>carlos@empresa.com.br (super_admin)</p>
-              <p>marina@empresa.com.br (admin)</p>
-              <p>lucas@empresa.com.br (supervisor)</p>
-              <p>beatriz@empresa.com.br (agent)</p>
-              <p className="mt-2"><strong>Senha:</strong> admin123</p>
-            </div>
+            <p className="text-center text-gray-400 text-sm mt-6">
+              WA Connect v3.2.0 &copy; 2026
+            </p>
           </div>
-
-          <p className="text-center text-gray-400 text-sm mt-6">
-            WA Connect v3.2.0 &copy; 2026
-          </p>
         </div>
       </div>
     );
@@ -506,8 +627,6 @@ export default function App() {
           currentUser={auth.user!}
           users={users}
           products={products}
-          templates={templates}
-          flows={flows}
           initialPhone={targetChatPhone}
           onInitialPhoneHandled={() => setTargetChatPhone(null)}
           onOpenNewLeadWithContact={openNewLeadWithContact}
@@ -592,33 +711,11 @@ export default function App() {
         />
       )}
 
-      {activeTab === 'templates' && (
-        <TemplatesView
-          templates={templates}
-          onRefresh={refreshAll}
-        />
-      )}
-
-      {activeTab === 'flows' && (
-        <FlowsView
-          flows={flows}
-          onRefresh={refreshAll}
-        />
-      )}
-
       {activeTab === 'campaigns' && (
         <CampaignsView
           campaigns={campaigns}
-          templates={templates}
           instances={instances}
           pipeline={currentPipeline}
-          onRefresh={refreshAll}
-        />
-      )}
-
-      {activeTab === 'profile' && (
-        <BusinessProfileView
-          instances={instances}
           onRefresh={refreshAll}
         />
       )}
@@ -627,7 +724,10 @@ export default function App() {
       {newInstanceModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
-            <h2 className="text-xl font-bold text-gray-900 mb-4">Nova Instância WhatsApp</h2>
+            <h2 className="text-xl font-bold text-gray-900 mb-4">Nova Conexão WhatsApp (Baileys)</h2>
+            <p className="text-xs text-gray-500 mb-4">
+              Crie uma instância Baileys. Após salvar, gere o QR Code e escaneie com o WhatsApp do celular.
+            </p>
             <form onSubmit={handleCreateInstance} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Nome da Instância</label>
@@ -640,43 +740,6 @@ export default function App() {
                   placeholder="Ex: Vendas Matriz"
                 />
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Provedor</label>
-                <select
-                  value={newProviderType}
-                  onChange={(e) => setNewProviderType(e.target.value as 'baileys' | 'cloud_api')}
-                  className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-                >
-                  <option value="baileys">Baileys (WhatsApp Web - QR Code)</option>
-                  <option value="cloud_api">Meta Cloud API (Oficial WABA)</option>
-                </select>
-              </div>
-              {newProviderType === 'cloud_api' && (
-                <>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">WABA ID</label>
-                    <input
-                      type="text"
-                      value={newWabaId}
-                      onChange={(e) => setNewWabaId(e.target.value)}
-                      required
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-                      placeholder="waba_123456789"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Phone Number ID</label>
-                    <input
-                      type="text"
-                      value={newPhoneId}
-                      onChange={(e) => setNewPhoneId(e.target.value)}
-                      required
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-                      placeholder="phone_id_123456789"
-                    />
-                  </div>
-                </>
-              )}
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
@@ -777,7 +840,6 @@ export default function App() {
                     <option value="low">Baixa</option>
                     <option value="medium">Média</option>
                     <option value="high">Alta</option>
-                    <option value="urgent">Urgente</option>
                   </select>
                 </div>
                 <div>

@@ -11,7 +11,6 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
   proto,
-  isJidBroadcast,
   jidNormalizedUser,
   generateMessageID,
   downloadMediaMessage,
@@ -41,10 +40,8 @@ export interface IWhatsAppProvider {
   disconnect(instanceId: string): Promise<void>;
   restart(instanceId: string): Promise<void>;
   sendMessage(instanceId: string, toPhone: string, content: string, type?: MessageType, mediaUrl?: string, fileName?: string): Promise<ChatMessage>;
-  sendTemplate(instanceId: string, toPhone: string, templateId: string, parameters?: string[]): Promise<ChatMessage>;
   sendProduct(instanceId: string, toPhone: string, productId: string): Promise<ChatMessage>;
   sendInteractive(instanceId: string, toPhone: string, interactiveData: ChatMessage['interactiveData']): Promise<ChatMessage>;
-  sendFlow(instanceId: string, toPhone: string, flowId: string): Promise<ChatMessage>;
   getStatus(instanceId: string): InstanceStatus;
 }
 
@@ -57,7 +54,6 @@ interface BaileysSession {
   phone?: string;
   retryCount: number;
   lastActivity: Date;
-  // Stability improvements for Render
   pingInterval?: NodeJS.Timeout;
   reconnectTimeout?: NodeJS.Timeout;
   lastPongReceived: Date;
@@ -197,7 +193,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       try {
         // Send a ping using Baileys' built-in mechanism
-        // We use a lightweight query to check connection
         await session.socket.query({
           tag: 'iq',
           attrs: {
@@ -238,6 +233,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     console.log(`[Baileys:${instanceId}] Scheduling reconnection attempt ${session.retryCount + 1}/${this.MAX_RETRIES}...`);
 
+    db.updateInstance(instanceId, { status: 'reconnecting' });
+    this.broadcast('instance.updated', { instanceId, status: 'reconnecting' });
+
     const delay = this.calculateRetryDelay(session.retryCount);
 
     session.reconnectTimeout = setTimeout(() => {
@@ -250,8 +248,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           this.handleReconnection(instanceId);
         } else {
           console.error(`[Baileys:${instanceId}] Max retries (${this.MAX_RETRIES}) reached, giving up`);
-          db.updateInstance(instanceId, { status: 'disconnected' });
-          this.broadcast('instance.updated', { instanceId, status: 'disconnected' });
+          db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao reconectar após várias tentativas' });
+          this.broadcast('instance.updated', { instanceId, status: 'error' });
           db.addLog('error', 'baileys', `Instância "${instance.name}" falhou ao reconectar após ${this.MAX_RETRIES} tentativas.`);
         }
       });
@@ -262,11 +260,14 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
   private async restoreSessions() {
     try {
-      const instances = db.getInstances().filter(i => i.provider === 'baileys' && i.status === 'connected');
+      const instances = db.getInstances().filter(i => i.provider === 'baileys');
       for (const instance of instances) {
-        if (instance.phone) {
+        // Somente tenta restaurar se já estiver conectada ou em erro (reconexão automática)
+        if (instance.status === 'connected' || instance.status === 'error') {
           console.log(`[Baileys] Restaurando sessão para ${instance.name} (${instance.id})`);
-          await this.connectBaileys(instance.id);
+          await this.connectBaileys(instance.id).catch(err => {
+            console.error(`[Baileys] Falha ao restaurar ${instance.id}:`, err.message);
+          });
         }
       }
     } catch (err) {
@@ -285,18 +286,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       throw new Error(`Instância ${instanceId} não encontrada`);
     }
 
-    // Cloud API uses Meta Access Tokens / Embedded Signup, not QR codes
-    if (instance.provider === 'cloud_api') {
-      db.updateInstance(instanceId, {
-        status: 'connected',
-        uptimeSeconds: 10
-      });
-      this.broadcast('instance.updated', { instanceId, status: 'connected' });
-      db.addLog('info', 'cloud_api', `Instância Meta Cloud API "${instance.name}" conectada via Webhook WABA.`);
-      return {};
-    }
-
-    // Baileys real connection
+    // Baileys é o único provedor suportado
     return this.connectBaileys(instanceId);
   }
 
@@ -407,7 +397,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           db.updateInstance(instanceId, {
             status: 'qrcode',
             qrCode: qrCodeDataUrl,
-            pairingCode: undefined
+            pairingCode: undefined,
+            failureReason: undefined
           });
 
           this.broadcast('instance.qrcode', {
@@ -433,7 +424,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             phone,
             qrCode: undefined,
             pairingCode: undefined,
-            profileName: socket.user?.name || `WA Connect - ${phone}`,
+            lastConnectedAt: new Date().toISOString(),
+            failureReason: undefined,
+            profileName: socket.user?.name || `WhatsApp - ${phone}`,
             uptimeSeconds: Math.floor((Date.now() - session.lastActivity.getTime()) / 1000)
           });
 
@@ -531,11 +524,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       socket.ev.on('contacts.upsert', () => {
         // Contacts updated
       });
-
     } catch (err: any) {
       console.error(`[Baileys] Erro ao conectar ${instanceId}:`, err);
-      db.updateInstance(instanceId, { status: 'disconnected' });
-      this.broadcast('instance.updated', { instanceId, status: 'disconnected' });
+      db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
+      this.broadcast('instance.updated', { instanceId, status: 'error' });
       db.addLog('error', 'baileys', `Erro na conexão "${instanceId}": ${err.message}`);
       throw err;
     }
@@ -623,7 +615,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         conversation,
         userMessage: messageContent
       });
-
     } catch (err) {
       console.error('[Baileys] Erro ao processar mensagem:', err);
     }
@@ -703,10 +694,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
   }
 
-  async confirmPairing(instanceId: string, phoneNumber?: string): Promise<WhatsAppInstance> {
-    // For Baileys, pairing is done via QR code scan.
-    // This method can be used for phone number pairing (code-based) if implemented.
-    // For now, we just wait for QR scan which is handled in connectBaileys.
+  async confirmPairing(instanceId: string): Promise<WhatsAppInstance> {
+    // Para Baileys, o pareamento é feito via leitura do QR Code.
+    // A confirmação efetiva acontece em connection.update (connection === 'open').
     const instance = db.getInstance(instanceId);
     if (!instance) throw new Error('Instância não encontrada');
 
@@ -741,12 +731,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     // Clear creds file for baileys
-    if (instance.provider === 'baileys') {
-      const sessionPath = path.join(this.sessionsDir, instanceId);
-      const credsPath = path.join(sessionPath, 'creds.json');
-      if (fs.existsSync(credsPath)) {
-        fs.unlinkSync(credsPath);
-      }
+    const sessionPath = path.join(this.sessionsDir, instanceId);
+    const credsPath = path.join(sessionPath, 'creds.json');
+    if (fs.existsSync(credsPath)) {
+      fs.unlinkSync(credsPath);
     }
 
     db.updateInstance(instanceId, {
@@ -756,8 +744,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       uptimeSeconds: 0
     });
 
-    const module = instance.provider === 'cloud_api' ? 'cloud_api' : 'baileys';
-    db.addLog('info', module, `Instância "${instanceId}" desconectada`);
+    db.addLog('info', 'baileys', `Instância "${instanceId}" desconectada`);
     this.broadcast('instance.updated', { instanceId, status: 'disconnected' });
     await this.dispatchWebhooks('instance.disconnected', { instanceId });
   }
@@ -767,177 +754,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     await this.disconnect(instanceId);
     await new Promise(r => setTimeout(r, 1000));
     await this.connect(instanceId);
-  }
-
-  async updateProfileViaBaileys(params: {
-    baileysInstanceId: string;
-    wabaPhoneId?: string;
-    profileName: string;
-    profileDescription: string;
-    profilePicUrl?: string;
-  }) {
-    const baileysInstance = db.getInstance(params.baileysInstanceId);
-    if (!baileysInstance) throw new Error(`Instância Baileys "${params.baileysInstanceId}" não encontrada.`);
-    if (baileysInstance.provider !== 'baileys') throw new Error(`A instância "${baileysInstance.name}" não é do tipo Baileys.`);
-
-    const session = this.baileysSessions.get(baileysInstance.id);
-    if (!session || !session.isConnected) {
-      throw new Error(`A sessão Baileys "${baileysInstance.name}" não está conectada.`);
-    }
-
-    const executedCommands: string[] = [];
-    const now = new Date().toISOString();
-
-    try {
-      // Update profile name
-      await session.socket.updateProfileName(params.profileName);
-      executedCommands.push(`sock.updateProfileName("${params.profileName}")`);
-
-      // Update profile status (about)
-      await session.socket.updateProfileStatus(params.profileDescription);
-      executedCommands.push(`sock.updateProfileStatus("${params.profileDescription}")`);
-
-      // Update profile picture if provided
-      if (params.profilePicUrl) {
-        let imageBuffer: Buffer;
-        if (params.profilePicUrl.startsWith('data:')) {
-          const base64 = params.profilePicUrl.split(',')[1];
-          imageBuffer = Buffer.from(base64, 'base64');
-        } else {
-          const res = await fetch(params.profilePicUrl);
-          imageBuffer = Buffer.from(await res.arrayBuffer());
-        }
-        const userId = session.socket.user?.id;
-        if (userId) {
-          await session.socket.updateProfilePicture(userId, imageBuffer);
-          executedCommands.push(`sock.updateProfilePicture("${userId}", [Buffer])`);
-        }
-      }
-
-      const updatedInstance = db.updateInstance(baileysInstance.id, {
-        profileName: params.profileName,
-        profilePicUrl: params.profilePicUrl || baileysInstance.profilePicUrl,
-        businessProfile: {
-          ...(baileysInstance.businessProfile || { name: params.profileName }),
-          name: params.profileName,
-          description: params.profileDescription,
-          profilePictureUrl: params.profilePicUrl || baileysInstance.profilePicUrl
-        }
-      });
-
-      // Persist session profile snapshot
-      const sessionPath = path.join(this.sessionsDir, baileysInstance.id);
-      if (!fs.existsSync(sessionPath)) fs.mkdirSync(sessionPath, { recursive: true });
-      fs.writeFileSync(
-        path.join(sessionPath, 'business-profile.json'),
-        JSON.stringify({
-          instanceId: baileysInstance.id,
-          profileName: params.profileName,
-          profileDescription: params.profileDescription,
-          hasCustomPhoto: Boolean(params.profilePicUrl),
-          executedCommands,
-          syncedAt: now
-        }, null, 2)
-      );
-
-      let updatedWabaPhone = null;
-      if (params.wabaPhoneId) {
-        updatedWabaPhone = db.updateWabaPhoneNumber(params.wabaPhoneId, {
-          linkedBaileysInstanceId: baileysInstance.id,
-          profileName: params.profileName,
-          profileDescription: params.profileDescription,
-          profilePicUrl: params.profilePicUrl,
-          lastBaileysSyncAt: now
-        });
-      }
-
-      db.addLog('info', 'baileys', `Perfil atualizado via Baileys (${baileysInstance.name}): ${executedCommands.join(' • ')}`);
-      this.broadcast('instance.updated', { instanceId: baileysInstance.id, profileName: params.profileName });
-      if (updatedWabaPhone) this.broadcast('waba.phone.updated', updatedWabaPhone);
-
-      await this.dispatchWebhooks('baileys.profile.updated', {
-        baileysInstanceId: baileysInstance.id,
-        wabaPhoneId: params.wabaPhoneId,
-        profileName: params.profileName,
-        profileDescription: params.profileDescription,
-        executedCommands
-      });
-
-      return { instance: updatedInstance, wabaPhone: updatedWabaPhone, executedCommands, syncedAt: now };
-
-    } catch (err: any) {
-      db.addLog('error', 'baileys', `Falha ao atualizar perfil Baileys: ${err.message}`);
-      throw err;
-    }
-  }
-
-  async syncWabaPhoneProfile(params: {
-    wabaPhoneId: string;
-    profileName: string;
-    profileDescription: string;
-    profilePicUrl?: string;
-    syncMode?: 'cloud_api' | 'baileys' | 'both';
-    baileysInstanceId?: string;
-  }) {
-    const phone = db.getWabaPhoneNumber(params.wabaPhoneId);
-    if (!phone) throw new Error('Número WABA não encontrado');
-
-    const mode = params.syncMode || 'both';
-    const now = new Date().toISOString();
-    const executedCommands: string[] = [];
-
-    if (mode === 'cloud_api' || mode === 'both') {
-      executedCommands.push(
-        `POST https://graph.facebook.com/v21.0/${phone.phoneNumberId}/whatsapp_business_profile (about, profile_picture_handle)`
-      );
-
-      const matchingCloudInst = db.getInstances().find(
-        i => i.provider === 'cloud_api' && (i.phoneNumberId === phone.phoneNumberId || i.wabaId === phone.wabaId)
-      );
-      if (matchingCloudInst) {
-        db.updateInstance(matchingCloudInst.id, {
-          profileName: params.profileName,
-          profilePicUrl: params.profilePicUrl || matchingCloudInst.profilePicUrl,
-          businessProfile: {
-            ...(matchingCloudInst.businessProfile || { name: params.profileName }),
-            name: params.profileName,
-            description: params.profileDescription,
-            profilePictureUrl: params.profilePicUrl || matchingCloudInst.profilePicUrl
-          }
-        });
-      }
-      db.addLog('info', 'cloud_api', `Perfil sincronizado via Meta Cloud API para ${phone.displayPhoneNumber}`);
-    }
-
-    if ((mode === 'baileys' || mode === 'both') && params.baileysInstanceId) {
-      const baileysResult = await this.updateProfileViaBaileys({
-        baileysInstanceId: params.baileysInstanceId,
-        wabaPhoneId: phone.id,
-        profileName: params.profileName,
-        profileDescription: params.profileDescription,
-        profilePicUrl: params.profilePicUrl
-      });
-      executedCommands.push(...baileysResult.executedCommands);
-    }
-
-    const updatedPhone = db.updateWabaPhoneNumber(phone.id, {
-      profileName: params.profileName,
-      profileDescription: params.profileDescription,
-      profilePicUrl: params.profilePicUrl || phone.profilePicUrl,
-      linkedBaileysInstanceId: params.baileysInstanceId || phone.linkedBaileysInstanceId,
-      lastBaileysSyncAt: now
-    });
-
-    this.broadcast('waba.phone.updated', updatedPhone);
-    await this.dispatchWebhooks('waba.profile.synced', {
-      wabaPhoneId: phone.id,
-      phoneNumberId: phone.phoneNumberId,
-      syncMode: mode,
-      profileName: params.profileName,
-      executedCommands
-    });
-
-    return { wabaPhone: updatedPhone, executedCommands, syncedAt: now };
   }
 
   // ========== SEND METHODS ==========
@@ -965,14 +781,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const rawConversation = db.createOrGetConversation(instanceId, contact);
     const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
-    // 24-Hour Window Validation for Meta Cloud API
-    if (instance?.provider === 'cloud_api' && type === 'text') {
-      if (!conversation.isWindowOpen) {
-        throw new Error('A janela de 24 horas da Meta expirou. Use um Template Oficial Aprovado.');
-      }
-    }
-
-    // Send via Baileys if connected
+    // Envio via Baileys (único provedor)
     if (instance?.provider === 'baileys') {
       await this.sendBaileysMessage(instanceId, cleanPhone, content, type, mediaUrl, fileName);
     }
@@ -989,8 +798,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       status: 'sent'
     });
 
-    const module = instance?.provider === 'cloud_api' ? 'cloud_api' : 'baileys';
-    db.addLog('info', module, `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}]`);
+    db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}]`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
 
     // Simulate progression for UI
@@ -1004,7 +812,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }, 2200);
 
     await this.dispatchWebhooks('message.sent', {
-      instanceId, to: cleanPhone, messageId: message.id, content, type
+      instanceId,
+      to: cleanPhone,
+      messageId: message.id,
+      content,
+      type
     });
 
     return message;
@@ -1107,51 +919,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
   }
 
-  async sendTemplate(instanceId: string, toPhone: string, templateId: string, parameters: string[] = []): Promise<ChatMessage> {
-    const template = db.getTemplate(templateId);
-    if (!template) throw new Error('Template não encontrado');
-    if (template.status !== 'APPROVED') {
-      throw new Error(`Template "${template.name}" não está aprovado (Status: ${template.status})`);
-    }
-
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    let contact = db.getContacts().find(c => c.phone === cleanPhone);
-    if (!contact) {
-      contact = db.createContact({ name: `Lead ${cleanPhone.slice(-4)}`, phone: cleanPhone, source: 'Template Campaign' });
-    }
-
-    const conversation = db.createOrGetConversation(instanceId, contact);
-
-    const bodyComponent = template.components.find(c => c.type === 'BODY');
-    let renderedText = bodyComponent?.text || `[Template: ${template.name}]`;
-    parameters.forEach((param, idx) => {
-      renderedText = renderedText.replace(new RegExp(`\\{\\{${idx + 1}\\}\\}`, 'g'), param);
-    });
-
-    // For Baileys, templates are sent as regular messages with formatted text
-    // For Cloud API, would use actual template API
-    if (db.getInstance(instanceId)?.provider === 'baileys') {
-      await this.sendBaileysMessage(instanceId, cleanPhone, renderedText, 'text');
-    }
-
-    const message = db.addMessage({
-      conversationId: conversation.id,
-      instanceId,
-      fromMe: true,
-      senderPhone: 'me',
-      type: 'template',
-      content: renderedText,
-      status: 'sent',
-      templateData: { templateId: template.id, templateName: template.name, language: template.language, parameters }
-    });
-
-    db.addLog('info', 'cloud_api', `Template "${template.name}" enviado para ${cleanPhone}`);
-    this.broadcast('message.created', { message, conversationId: conversation.id });
-    await this.dispatchWebhooks('message.sent', { instanceId, to: cleanPhone, messageId: message.id, templateName: template.name });
-
-    return message;
-  }
-
   async sendProduct(instanceId: string, toPhone: string, productId: string): Promise<ChatMessage> {
     const product = db.getProduct(productId);
     if (!product) throw new Error('Produto não encontrado no catálogo');
@@ -1164,10 +931,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     const conversation = db.createOrGetConversation(instanceId, contact);
 
-    // Baileys doesn't have native product messages, send as formatted text + image
+    // Baileys envia o produto como imagem com legenda + texto descritivo
     const productText = `*${product.title}*\n${product.description}\n\n💰 *R$ ${product.price.toFixed(2)}*\n📦 SKU: ${product.sku}`;
 
-    if (db.getInstance(instanceId)?.provider === 'baileys' && product.imageUrl) {
+    if (product.imageUrl) {
       await this.sendBaileysMessage(instanceId, cleanPhone, productText, 'image', product.imageUrl, `${product.sku}.jpg`);
     } else {
       await this.sendBaileysMessage(instanceId, cleanPhone, productText, 'text');
@@ -1181,10 +948,17 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type: 'product',
       content: `Produto: ${product.title} (R$ ${product.price.toFixed(2)})`,
       status: 'sent',
-      productData: { productId: product.id, title: product.title, price: product.price, currency: product.currency, imageUrl: product.imageUrl, description: product.description }
+      productData: {
+        productId: product.id,
+        title: product.title,
+        price: product.price,
+        currency: product.currency,
+        imageUrl: product.imageUrl,
+        description: product.description
+      }
     });
 
-    db.addLog('info', 'cloud_api', `Produto "${product.title}" enviado para ${cleanPhone}`);
+    db.addLog('info', 'baileys', `Produto "${product.title}" enviado para ${cleanPhone}`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
     return message;
   }
@@ -1202,8 +976,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     // Build interactive message for Baileys
     let messageContent = interactiveData.header || 'Opções:';
-    const buttons: Array<{buttonId: string; buttonText: {displayText: string}; type: number}> = [];
-    const sections: Array<{title: string; rows: Array<{rowId: string; title: string; description?: string}>}> = [];
+    const buttons: Array<{ buttonId: string; buttonText: { displayText: string }; type: number }> = [];
+    const sections: Array<{ title: string; rows: Array<{ rowId: string; title: string; description?: string }> }> = [];
 
     if (interactiveData.type === 'buttons' && interactiveData.buttons) {
       interactiveData.buttons.forEach((btn, i) => {
@@ -1224,23 +998,21 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       messageContent += '\n' + sections.flatMap(s => s.rows.map(r => `• ${r.title}`)).join('\n');
     }
 
-    if (db.getInstance(instanceId)?.provider === 'baileys') {
-      const session = this.baileysSessions.get(instanceId);
-      if (session?.isConnected && session.socket) {
-        const jid = `${cleanPhone}@s.whatsapp.net`;
-        if (buttons.length > 0) {
-          await session.socket.sendMessage(jid, {
-            text: messageContent,
-            footer: interactiveData.footer,
-            buttons: buttons
-          } as any);
-        } else if (sections.length > 0) {
-          await session.socket.sendMessage(jid, {
-            text: messageContent,
-            footer: interactiveData.footer,
-            listMessage: { sections, buttonText: 'Ver opções', title: interactiveData.header || 'Menu' }
-          } as any);
-        }
+    const session = this.baileysSessions.get(instanceId);
+    if (session?.isConnected && session.socket) {
+      const jid = `${cleanPhone}@s.whatsapp.net`;
+      if (buttons.length > 0) {
+        await session.socket.sendMessage(jid, {
+          text: messageContent,
+          footer: interactiveData.footer,
+          buttons: buttons
+        } as any);
+      } else if (sections.length > 0) {
+        await session.socket.sendMessage(jid, {
+          text: messageContent,
+          footer: interactiveData.footer,
+          listMessage: { sections, buttonText: 'Ver opções', title: interactiveData.header || 'Menu' }
+        } as any);
       }
     }
 
@@ -1255,35 +1027,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       interactiveData
     });
 
-    db.addLog('info', 'cloud_api', `Interativo (${interactiveData.type}) enviado para ${cleanPhone}`);
-    this.broadcast('message.created', { message, conversationId: conversation.id });
-    return message;
-  }
-
-  async sendFlow(instanceId: string, toPhone: string, flowId: string): Promise<ChatMessage> {
-    const flow = db.getFlows().find(f => f.id === flowId);
-    if (!flow) throw new Error('WhatsApp Flow não encontrado');
-
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    let contact = db.getContacts().find(c => c.phone === cleanPhone);
-    if (!contact) {
-      contact = db.createContact({ name: `Lead ${cleanPhone.slice(-4)}`, phone: cleanPhone, source: 'Flow Inbound' });
-    }
-
-    const conversation = db.createOrGetConversation(instanceId, contact);
-
-    const message = db.addMessage({
-      conversationId: conversation.id,
-      instanceId,
-      fromMe: true,
-      senderPhone: 'me',
-      type: 'flow',
-      content: `Flow: ${flow.title}`,
-      status: 'sent',
-      flowData: { flowId: flow.id, flowName: flow.name, ctaText: flow.ctaText }
-    });
-
-    db.addLog('info', 'cloud_api', `Flow "${flow.name}" enviado para ${cleanPhone}`);
+    db.addLog('info', 'baileys', `Interativo (${interactiveData.type}) enviado para ${cleanPhone}`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
     return message;
   }
@@ -1297,7 +1041,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     mediaUrl?: string,
     flowPayload?: Record<string, any>
   ): Promise<ChatMessage> {
-    // Manual simulation endpoint for testing
+    // Endpoint manual de simulação para testes (não exibe dados fictícios da aplicação)
     const cleanPhone = fromPhone.replace(/\D/g, '');
     let contact = db.getContacts().find(c => c.phone === cleanPhone);
 
@@ -1322,16 +1066,20 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type,
       content,
       mediaUrl,
-      flowData: flowPayload ? { flowId: 'flow-response', flowName: 'Resposta de Formulário', ctaText: 'Ver Dados', responsePayload: flowPayload } : undefined,
       status: 'read'
     });
 
-    const instance = db.getInstance(instanceId);
-    const module = instance?.provider === 'cloud_api' ? 'cloud_api' : 'baileys';
-    db.addLog('info', module, `Msg simulada de ${contact.name} (+${cleanPhone}): ${content.slice(0, 30)}`);
+    db.addLog('info', 'baileys', `Msg de teste de ${contact.name} (+${cleanPhone}): ${content.slice(0, 30)}`);
     this.broadcast('message.created', { message, conversationId: conversation.id, contact });
 
-    await this.dispatchWebhooks('message.received', { instanceId, from: cleanPhone, senderName: contact.name, messageId: message.id, content, type });
+    await this.dispatchWebhooks('message.received', {
+      instanceId,
+      from: cleanPhone,
+      senderName: contact.name,
+      messageId: message.id,
+      content,
+      type
+    });
 
     await this.processAutomations({ instanceId, contact, conversation, message, isNewContact });
     await this.processChatbot({ instanceId, contact, conversation, userMessage: content });
@@ -1339,7 +1087,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     return message;
   }
 
-  // ========== AUTOMATIONS & CHATBOT (unchanged) ==========
+  // ========== AUTOMATIONS & CHATBOT ==========
 
   private async processAutomations(context: {
     instanceId: string;
@@ -1374,10 +1122,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (action.type === 'send_message' && action.config.message) {
             setTimeout(async () => {
               await this.sendMessage(context.instanceId, context.contact.phone, action.config.message);
-            }, 1000);
-          } else if (action.type === 'send_template' && action.config.templateId) {
-            setTimeout(async () => {
-              await this.sendTemplate(context.instanceId, context.contact.phone, action.config.templateId, [context.contact.name]);
             }, 1000);
           } else if (action.type === 'create_lead') {
             const existingLead = db.getLeads().find(l => l.contactId === context.contact.id);
@@ -1433,9 +1177,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (matchOption) {
       setTimeout(async () => {
         await this.sendMessage(context.instanceId, context.contact.phone, matchOption.response);
-        if (matchOption.action === 'send_flow' && matchOption.flowId) {
-          await this.sendFlow(context.instanceId, context.contact.phone, matchOption.flowId);
-        }
       }, 1000);
       return;
     }
@@ -1486,13 +1227,29 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         wh.lastDeliveryAt = new Date().toISOString();
         db.updateWebhook(wh.id, { lastDeliveryStatus: status, lastDeliveryAt: wh.lastDeliveryAt });
 
-        db.addWebhookLog({ webhookId: wh.id, url: wh.url, event, statusCode: status, latencyMs: latency, payload, response: responseText.slice(0, 150) });
+        db.addWebhookLog({
+          webhookId: wh.id,
+          url: wh.url,
+          event,
+          statusCode: status,
+          latencyMs: latency,
+          payload,
+          response: responseText.slice(0, 150)
+        });
       } catch (err: any) {
         wh.failureCount = (wh.failureCount || 0) + 1;
         wh.lastDeliveryStatus = 500;
         wh.lastDeliveryAt = new Date().toISOString();
         db.updateWebhook(wh.id, { lastDeliveryStatus: 500, failureCount: wh.failureCount });
-        db.addWebhookLog({ webhookId: wh.id, url: wh.url, event, statusCode: 500, latencyMs: Date.now() - startTime, payload, response: err.message || 'Connection timeout' });
+        db.addWebhookLog({
+          webhookId: wh.id,
+          url: wh.url,
+          event,
+          statusCode: 500,
+          latencyMs: Date.now() - startTime,
+          payload,
+          response: err.message || 'Connection timeout'
+        });
       }
     }
   }

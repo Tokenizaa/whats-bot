@@ -24,12 +24,7 @@ import {
   SystemLogEntry,
   AnalyticsSummary,
   ProductItem,
-  WhatsAppTemplate,
-  WhatsAppFlow,
   Campaign,
-  BusinessProfile,
-  WabaPhoneNumber,
-  SqliteEnvironmentInfo,
   AuthUser,
   AuthSession,
   UserRole
@@ -37,7 +32,6 @@ import {
 
 interface DatabaseSchema {
   instances: WhatsAppInstance[];
-  wabaPhoneNumbers: WabaPhoneNumber[];
   contacts: Contact[];
   conversations: Conversation[];
   messages: ChatMessage[];
@@ -53,13 +47,10 @@ interface DatabaseSchema {
   apiKeys: ApiKey[];
   logs: SystemLogEntry[];
   products: ProductItem[];
-  templates: WhatsAppTemplate[];
-  flows: WhatsAppFlow[];
   campaigns: Campaign[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const LEGACY_JSON_FILE = path.join(DATA_DIR, 'waconnect_db.json');
 
 const INITIAL_PIPELINE: Pipeline = {
   id: 'pipeline-default',
@@ -77,10 +68,10 @@ const INITIAL_PIPELINE: Pipeline = {
 };
 
 const INITIAL_USERS: SystemUser[] = [
-  { id: 'user-1', name: 'Carlos Silveira', email: 'carlos@empresa.com.br', role: 'super_admin', status: 'active', avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80' },
-  { id: 'user-2', name: 'Marina Fontes', email: 'marina@empresa.com.br', role: 'admin', status: 'active', avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80' },
-  { id: 'user-3', name: 'Lucas Prado', email: 'lucas@empresa.com.br', role: 'supervisor', status: 'active', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80' },
-  { id: 'user-4', name: 'Beatriz Lima', email: 'beatriz@empresa.com.br', role: 'agent', status: 'active', avatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80' }
+  { id: 'user-1', name: 'Administrador', email: 'admin@empresa.com.br', role: 'super_admin', status: 'active' },
+  { id: 'user-2', name: 'Maria Oliveira', email: 'marina@empresa.com.br', role: 'admin', status: 'active' },
+  { id: 'user-3', name: 'Lucas Prado', email: 'lucas@empresa.com.br', role: 'supervisor', status: 'active' },
+  { id: 'user-4', name: 'Beatriz Lima', email: 'beatriz@empresa.com.br', role: 'agent', status: 'active' }
 ];
 
 // Password hashing utilities (PBKDF2 with SHA-256)
@@ -101,120 +92,13 @@ function verifyPassword(password: string, hashedPassword: string): boolean {
   return hash.toString('hex') === hashHex;
 }
 
-// Initial auth users with hashed passwords (default password: "admin123" for all)
-const DEFAULT_PASSWORD_HASH = hashPassword('admin123');
+// Senha padrão DESATIVADA: o primeiro administrador deve definir sua própria senha no setup inicial.
+// Não há mais senha admin123 universal.
+const NO_DEFAULT_PASSWORD = hashPassword('__NO_DEFAULT_PASSWORD_DISABLED__');
 
-const INITIAL_AUTH_USERS: AuthUser[] = [
-  {
-    id: 'auth-user-1',
-    name: 'Carlos Silveira',
-    email: 'carlos@empresa.com.br',
-    role: 'super_admin',
-    status: 'active',
-    avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-    passwordHash: DEFAULT_PASSWORD_HASH,
-    createdAt: '2026-10-15T08:00:00Z',
-    updatedAt: new Date().toISOString()
-  },
-  {
-    id: 'auth-user-2',
-    name: 'Marina Fontes',
-    email: 'marina@empresa.com.br',
-    role: 'admin',
-    status: 'active',
-    avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80',
-    passwordHash: DEFAULT_PASSWORD_HASH,
-    createdAt: '2026-10-15T08:00:00Z',
-    updatedAt: new Date().toISOString()
-  },
-  {
-    id: 'auth-user-3',
-    name: 'Lucas Prado',
-    email: 'lucas@empresa.com.br',
-    role: 'supervisor',
-    status: 'active',
-    avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-    passwordHash: DEFAULT_PASSWORD_HASH,
-    createdAt: '2026-10-15T08:00:00Z',
-    updatedAt: new Date().toISOString()
-  },
-  {
-    id: 'auth-user-4',
-    name: 'Beatriz Lima',
-    email: 'beatriz@empresa.com.br',
-    role: 'agent',
-    status: 'active',
-    avatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80',
-    passwordHash: DEFAULT_PASSWORD_HASH,
-    createdAt: '2026-10-15T08:00:00Z',
-    updatedAt: new Date().toISOString()
-  }
-];
+const INITIAL_AUTH_USERS: AuthUser[] = [];
 
-const INITIAL_INSTANCES: WhatsAppInstance[] = [
-  {
-    id: 'inst-cloud-oficial',
-    name: 'WABA Oficial - Meta Cloud API',
-    provider: 'cloud_api',
-    phone: '551130908800',
-    status: 'connected',
-    profileName: 'WA Connect Soluções Corporativas',
-    profilePicUrl: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150&auto=format&fit=crop&q=80',
-    batteryLevel: 100,
-    uptimeSeconds: 259200,
-    createdAt: '2026-10-15T08:00:00Z',
-    updatedAt: new Date().toISOString(),
-    messagesSent: 18450,
-    messagesReceived: 14220,
-    wabaId: 'waba_102938475620192',
-    phoneNumberId: 'phone_id_998877665544',
-    businessAccountId: 'meta_b_88229911',
-    accessTokenMasked: 'EAAG982...b91a',
-    qualityRating: 'GREEN',
-    messagingLimit: 'TIER_10K',
-    verifiedName: 'WA Connect Soluções Ltda',
-    isOfficialVerified: true,
-    businessProfile: {
-      name: 'WA Connect Soluções Corporativas',
-      description: 'Plataforma oficial WhatsApp Business Cloud API, CRM Kanban e Automações Enterprise.',
-      category: 'SOFTWARE',
-      address: 'Av. Paulista, 1000 - Bela Vista, São Paulo - SP, 01310-100',
-      email: 'contato@waconnect.com.br',
-      website: 'https://waconnect.com.br',
-      businessHours: 'Segunda a Sexta: 09:00 - 18:00'
-    }
-  },
-  {
-    id: 'inst-vendas',
-    name: 'Vendas Matriz - WhatsApp Web (Baileys)',
-    provider: 'baileys',
-    phone: '5511988223344',
-    status: 'connected',
-    profileName: 'WA Connect Comercial',
-    profilePicUrl: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&auto=format&fit=crop&q=80',
-    batteryLevel: 94,
-    uptimeSeconds: 86420,
-    createdAt: '2026-11-01T08:00:00Z',
-    updatedAt: new Date().toISOString(),
-    messagesSent: 1420,
-    messagesReceived: 1890
-  },
-  {
-    id: 'inst-suporte',
-    name: 'Suporte N1 & SAC (Baileys)',
-    provider: 'baileys',
-    phone: '5511977112233',
-    status: 'connected',
-    profileName: 'Central de Suporte',
-    profilePicUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-    batteryLevel: 88,
-    uptimeSeconds: 43200,
-    createdAt: '2026-11-02T10:00:00Z',
-    updatedAt: new Date().toISOString(),
-    messagesSent: 840,
-    messagesReceived: 1120
-  }
-];
+const INITIAL_INSTANCES: WhatsAppInstance[] = [];
 
 const INITIAL_PRODUCTS: ProductItem[] = [
   {
@@ -222,7 +106,7 @@ const INITIAL_PRODUCTS: ProductItem[] = [
     title: 'Plano WA Connect Enterprise Anual',
     price: 997.00,
     currency: 'BRL',
-    description: 'Acesso completo ao motor Cloud API + Baileys, instâncias ilimitadas, CRM Kanban, Webhooks e suporte 24/7.',
+    description: 'Acesso completo ao motor Baileys, instâncias ilimitadas, CRM Kanban, Webhooks e suporte 24/7.',
     imageUrl: 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=600&auto=format&fit=crop&q=80',
     sku: 'WAC-ENT-ANUAL',
     inStock: true,
@@ -234,7 +118,7 @@ const INITIAL_PRODUCTS: ProductItem[] = [
     title: 'Setup & Onboarding Guiado com Especialista',
     price: 1500.00,
     currency: 'BRL',
-    description: 'Configuração completa de WABA Meta, aprovação de templates, importação de contatos e treinamento da equipe de vendas.',
+    description: 'Configuração completa de instâncias Baileys, importação de contatos e treinamento da equipe de vendas.',
     imageUrl: 'https://images.unsplash.com/photo-1551836022-d5d88e9218df?w=600&auto=format&fit=crop&q=80',
     sku: 'WAC-SETUP-01',
     inStock: true,
@@ -252,208 +136,12 @@ const INITIAL_PRODUCTS: ProductItem[] = [
     inStock: true,
     category: 'Módulos Adicionais',
     retailerId: 'ret_003'
-  },
-  {
-    id: 'prod-api-credits',
-    title: 'Pacote 10.000 Mensagens Cloud API Meta',
-    price: 490.00,
-    currency: 'BRL',
-    description: 'Créditos para disparos de templates oficiais de marketing e utilidade com alta taxa de entrega e zero bloqueios.',
-    imageUrl: 'https://images.unsplash.com/photo-1556742049-0a67e557224e?w=600&auto=format&fit=crop&q=80',
-    sku: 'WAC-META-10K',
-    inStock: true,
-    category: 'Créditos Meta',
-    retailerId: 'ret_004'
   }
 ];
 
-const INITIAL_TEMPLATES: WhatsAppTemplate[] = [
-  {
-    id: 'tpl-boas-vindas',
-    name: 'boas_vindas_comercial',
-    category: 'MARKETING',
-    language: 'pt_BR',
-    status: 'APPROVED',
-    qualityRating: 'HIGH',
-    lastUpdated: '2026-11-01T12:00:00Z',
-    components: [
-      {
-        type: 'HEADER',
-        format: 'TEXT',
-        text: 'Bem-vindo à WA Connect!'
-      },
-      {
-        type: 'BODY',
-        text: 'Olá {{1}}, obrigado pelo interesse em nossas soluções corporativas de WhatsApp Business e CRM. Preparamos uma demonstração exclusiva para você.'
-      },
-      {
-        type: 'FOOTER',
-        text: 'Responda com uma das opções abaixo:'
-      },
-      {
-        type: 'BUTTONS',
-        buttons: [
-          { type: 'QUICK_REPLY', text: 'Quero Demonstração' },
-          { type: 'QUICK_REPLY', text: 'Ver Catálogo' },
-          { type: 'URL', text: 'Acessar Plataforma', url: 'https://waconnect.com.br' }
-        ]
-      }
-    ]
-  },
-  {
-    id: 'tpl-proposta-comercial',
-    name: 'proposta_comercial_atualizada',
-    category: 'UTILITY',
-    language: 'pt_BR',
-    status: 'APPROVED',
-    qualityRating: 'HIGH',
-    lastUpdated: '2026-11-03T15:30:00Z',
-    components: [
-      {
-        type: 'HEADER',
-        format: 'DOCUMENT',
-        text: 'Proposta Comercial - WA Connect'
-      },
-      {
-        type: 'BODY',
-        text: 'Olá {{1}}, conforme combinamos, sua proposta para {{2}} no valor de {{3}} está disponível para download no documento acima.'
-      },
-      {
-        type: 'FOOTER',
-        text: 'Proposta válida por 5 dias úteis.'
-      },
-      {
-        type: 'BUTTONS',
-        buttons: [
-          { type: 'QUICK_REPLY', text: 'Aprovar Proposta' },
-          { type: 'QUICK_REPLY', text: 'Falar com Consultor' }
-        ]
-      }
-    ]
-  },
-  {
-    id: 'tpl-cobranca-pix',
-    name: 'lembrete_fatura_pix',
-    category: 'UTILITY',
-    language: 'pt_BR',
-    status: 'APPROVED',
-    qualityRating: 'HIGH',
-    lastUpdated: '2026-11-05T09:00:00Z',
-    components: [
-      {
-        type: 'HEADER',
-        format: 'TEXT',
-        text: 'Aviso de Fatura Gerada'
-      },
-      {
-        type: 'BODY',
-        text: 'Olá {{1}}, sua fatura referente ao serviço {{2}} no valor de {{3}} vence em {{4}}. Copie o código PIX abaixo para pagar com rapidez.'
-      },
-      {
-        type: 'FOOTER',
-        text: 'Identificação automática sem envio de comprovante.'
-      },
-      {
-        type: 'BUTTONS',
-        buttons: [
-          { type: 'QUICK_REPLY', text: 'Copiar Chave PIX' },
-          { type: 'QUICK_REPLY', text: 'Já Efetuei o Pagamento' }
-        ]
-      }
-    ]
-  },
-  {
-    id: 'tpl-auth-2fa',
-    name: 'codigo_autenticacao',
-    category: 'AUTHENTICATION',
-    language: 'pt_BR',
-    status: 'APPROVED',
-    qualityRating: 'HIGH',
-    lastUpdated: '2026-10-20T10:00:00Z',
-    components: [
-      {
-        type: 'BODY',
-        text: 'Seu código de verificação para acesso seguro à WA Connect é: *{{1}}*. Válido por 10 minutos. Não compartilhe este código.'
-      },
-      {
-        type: 'BUTTONS',
-        buttons: [
-          { type: 'QUICK_REPLY', text: 'Copiar Código' }
-        ]
-      }
-    ]
-  }
-];
-
-const INITIAL_FLOWS: WhatsAppFlow[] = [
-  {
-    id: 'flow-agendamento',
-    name: 'Agendamento de Demonstração VIP',
-    category: 'appointment',
-    status: 'PUBLISHED',
-    ctaText: 'Agendar Horário 📅',
-    title: 'Agende sua Demonstração WA Connect',
-    description: 'Escolha a data, horário e informe o número de atendentes da sua empresa.',
-    createdAt: '2026-11-01T10:00:00Z',
-    fields: [
-      { id: 'f_empresa', label: 'Nome da sua Empresa', type: 'text', required: true, placeholder: 'Ex: ACME Corp' },
-      { id: 'f_atendentes', label: 'Quantidade de Atendentes', type: 'dropdown', required: true, options: ['1 a 3 atendentes', '4 a 10 atendentes', '11 a 30 atendentes', 'Mais de 30'] },
-      { id: 'f_data', label: 'Melhor Data para Demonstração', type: 'date', required: true },
-      { id: 'f_periodo', label: 'Turno Preferido', type: 'radio', required: true, options: ['Manhã (09h - 12h)', 'Tarde (14h - 18h)'] }
-    ]
-  },
-  {
-    id: 'flow-orcamento',
-    name: 'Solicitação de Orçamento Rápido',
-    category: 'lead_generation',
-    status: 'PUBLISHED',
-    ctaText: 'Simular Orçamento 💰',
-    title: 'Simulador de Orçamento Corporativo',
-    description: 'Selecione os módulos necessários para receber uma cotação instantânea.',
-    createdAt: '2026-11-04T14:00:00Z',
-    fields: [
-      { id: 'f_tipo_conexao', label: 'Tipo de Conexão WhatsApp Desejada', type: 'radio', required: true, options: ['Meta Cloud API Oficial (Sem bloqueios)', 'Baileys WhatsApp Web (QR Code)', 'Híbrido (Ambos)'] },
-      { id: 'f_volume_mensagens', label: 'Volume Mensal Estimado de Mensagens', type: 'dropdown', required: true, options: ['Até 5.000 / mês', '5.000 a 25.000 / mês', 'Mais de 50.000 / mês'] },
-      { id: 'f_crm_integrado', label: 'Deseja migrar leads para o CRM Kanban?', type: 'radio', required: true, options: ['Sim, com funil completo', 'Não, apenas atendimento'] }
-    ]
-  }
-];
-
-const INITIAL_CAMPAIGNS: Campaign[] = [
-  {
-    id: 'camp-black-friday',
-    name: 'Disparo de Oferta Especial Cloud API',
-    templateId: 'tpl-boas-vindas',
-    templateName: 'boas_vindas_comercial',
-    instanceId: 'inst-cloud-oficial',
-    status: 'completed',
-    audienceCount: 1250,
-    sentCount: 1250,
-    deliveredCount: 1210,
-    readCount: 940,
-    failedCount: 40,
-    targetTags: ['Decisor', 'Enterprise'],
-    targetStageId: 'stage-negociacao',
-    scheduledFor: '2026-11-08T10:00:00Z',
-    createdAt: '2026-11-07T18:00:00Z'
-  },
-  {
-    id: 'camp-reativacao',
-    name: 'Reativação de Leads em Espera',
-    templateId: 'tpl-proposta-comercial',
-    templateName: 'proposta_comercial_atualizada',
-    instanceId: 'inst-cloud-oficial',
-    status: 'running',
-    audienceCount: 480,
-    sentCount: 320,
-    deliveredCount: 310,
-    readCount: 220,
-    failedCount: 10,
-    targetTags: ['Proposta Enviada'],
-    targetStageId: 'stage-aguardando',
-    createdAt: '2026-11-10T08:00:00Z'
-  }
-];
+const INITIAL_TEMPLATES: any[] = [];
+const INITIAL_FLOWS: any[] = [];
+const INITIAL_CAMPAIGNS: Campaign[] = [];
 
 const INITIAL_CONTACTS: Contact[] = [
   {
@@ -540,7 +228,7 @@ const INITIAL_CONTACTS: Contact[] = [
 const INITIAL_CONVERSATIONS: Conversation[] = [
   {
     id: 'conv-1',
-    instanceId: 'inst-cloud-oficial',
+    instanceId: '',
     contactId: 'cont-1',
     contactName: 'Juliana Mendes',
     contactPhone: '5511998877665',
@@ -550,7 +238,7 @@ const INITIAL_CONVERSATIONS: Conversation[] = [
     unreadCount: 1,
     status: 'open',
     assignedAgentId: 'user-2',
-    assignedAgentName: 'Marina Fontes',
+    assignedAgentName: 'Maria Oliveira',
     isFavorite: true,
     tags: ['Enterprise', 'Quente'],
     lastCustomerMessageAt: new Date(Date.now() - 1000 * 60 * 12).toISOString(),
@@ -559,7 +247,7 @@ const INITIAL_CONVERSATIONS: Conversation[] = [
   },
   {
     id: 'conv-2',
-    instanceId: 'inst-vendas',
+    instanceId: '',
     contactId: 'cont-2',
     contactName: 'Rodrigo Albuquerque',
     contactPhone: '5521987654321',
@@ -578,12 +266,12 @@ const INITIAL_CONVERSATIONS: Conversation[] = [
   },
   {
     id: 'conv-3',
-    instanceId: 'inst-suporte',
+    instanceId: '',
     contactId: 'cont-3',
     contactName: 'Camila Rocha',
     contactPhone: '5531991234567',
     contactAvatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80',
-    lastMessage: 'Gostaria de saber como funciona a API oficial da Meta sem bloqueio.',
+    lastMessage: 'Gostaria de saber como funciona a conexão Baileys sem bloqueio.',
     lastMessageTimestamp: new Date(Date.now() - 1000 * 60 * 180).toISOString(),
     unreadCount: 2,
     status: 'pending',
@@ -597,7 +285,7 @@ const INITIAL_CONVERSATIONS: Conversation[] = [
   },
   {
     id: 'conv-4',
-    instanceId: 'inst-cloud-oficial',
+    instanceId: '',
     contactId: 'cont-4',
     contactName: 'Felipe Santana',
     contactPhone: '5541988990011',
@@ -607,12 +295,12 @@ const INITIAL_CONVERSATIONS: Conversation[] = [
     unreadCount: 0,
     status: 'open',
     assignedAgentId: 'user-2',
-    assignedAgentName: 'Marina Fontes',
+    assignedAgentName: 'Maria Oliveira',
     isFavorite: false,
     tags: ['Logística'],
     lastCustomerMessageAt: new Date(Date.now() - 1000 * 60 * 60 * 26).toISOString(),
     windowExpiresAt: new Date(Date.now() - 1000 * 60 * 60 * 2).toISOString(),
-    isWindowOpen: false // Janela de 24h fechada! Exige Template Oficial
+    isWindowOpen: false
   }
 ];
 
@@ -620,55 +308,30 @@ const INITIAL_MESSAGES: ChatMessage[] = [
   {
     id: 'msg-1',
     conversationId: 'conv-1',
-    instanceId: 'inst-cloud-oficial',
+    instanceId: '',
     fromMe: false,
     senderPhone: '5511998877665',
     senderName: 'Juliana Mendes',
     type: 'text',
-    content: 'Olá! Conheci a WA Connect através de uma recomendação. Queremos integrar a Cloud API da Meta com nosso ERP.',
+    content: 'Olá! Conheci a WA Connect através de uma recomendação. Queremos integrar a Baileys com nosso ERP.',
     status: 'read',
     timestamp: new Date(Date.now() - 1000 * 60 * 60 * 3).toISOString()
   },
   {
     id: 'msg-2',
     conversationId: 'conv-1',
-    instanceId: 'inst-cloud-oficial',
+    instanceId: '',
     fromMe: true,
     senderPhone: 'me',
-    type: 'template',
-    content: 'Template: boas_vindas_comercial enviado com sucesso.',
-    templateData: {
-      templateId: 'tpl-boas-vindas',
-      templateName: 'boas_vindas_comercial',
-      language: 'pt_BR',
-      parameters: ['Juliana Mendes']
-    },
+    type: 'text',
+    content: 'Olá Juliana, obrigado pelo interesse. Em que posso ajudar?',
     status: 'read',
     timestamp: new Date(Date.now() - 1000 * 60 * 60 * 2.8).toISOString()
   },
   {
     id: 'msg-3',
     conversationId: 'conv-1',
-    instanceId: 'inst-cloud-oficial',
-    fromMe: true,
-    senderPhone: 'me',
-    type: 'product',
-    content: 'Produto compartilhado: Plano WA Connect Enterprise Anual (R$ 997,00)',
-    productData: {
-      productId: 'prod-saas-enterprise',
-      title: 'Plano WA Connect Enterprise Anual',
-      price: 997.00,
-      currency: 'BRL',
-      imageUrl: 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=600&auto=format&fit=crop&q=80',
-      description: 'Acesso completo ao motor Cloud API + Baileys, instâncias ilimitadas, CRM Kanban e Webhooks.'
-    },
-    status: 'read',
-    timestamp: new Date(Date.now() - 1000 * 60 * 60 * 2.5).toISOString()
-  },
-  {
-    id: 'msg-4',
-    conversationId: 'conv-1',
-    instanceId: 'inst-cloud-oficial',
+    instanceId: '',
     fromMe: false,
     senderPhone: '5511998877665',
     senderName: 'Juliana Mendes',
@@ -693,7 +356,7 @@ const INITIAL_LEADS: Lead[] = [
     value: 12500,
     priority: 'high',
     assignedAgentId: 'user-2',
-    assignedAgentName: 'Marina Fontes',
+    assignedAgentName: 'Maria Oliveira',
     returnDate: '2026-11-12',
     tags: ['Enterprise', 'Quente'],
     notes: 'Contrato pronto para envio, fechamento previsto para esta semana.',
@@ -757,7 +420,7 @@ const INITIAL_LEADS: Lead[] = [
     value: 6500,
     priority: 'medium',
     assignedAgentId: 'user-2',
-    assignedAgentName: 'Marina Fontes',
+    assignedAgentName: 'Maria Oliveira',
     returnDate: '2026-11-15',
     tags: ['Logística', 'API'],
     notes: 'Aguardando validação técnica pelo time de dev do cliente.',
@@ -777,7 +440,7 @@ const INITIAL_LEADS: Lead[] = [
     value: 8900,
     priority: 'high',
     assignedAgentId: 'user-1',
-    assignedAgentName: 'Carlos Silveira',
+    assignedAgentName: 'Administrador',
     tags: ['E-commerce', 'Contrato Assinado'],
     notes: 'Pagamento anual confirmado via PIX.',
     createdAt: '2026-11-03T17:00:00Z',
@@ -790,16 +453,16 @@ const INITIAL_AUTOMATIONS: AutomationRule[] = [
   {
     id: 'auto-1',
     title: 'Boas-vindas para novos contatos',
-    description: 'Envia template de boas-vindas e cria card no Kanban na etapa "Novo Lead"',
+    description: 'Envia mensagem de boas-vindas e cria card no Kanban na etapa "Novo Lead"',
     isActive: true,
     trigger: 'contact_created',
     triggerConfig: {},
     actions: [
-      { type: 'send_template', config: { templateId: 'tpl-boas-vindas' } },
+      { type: 'send_message', config: { message: 'Olá! Seja bem-vindo à WA Connect. Como podemos te ajudar hoje?' } },
       { type: 'create_lead', config: { pipelineId: 'pipeline-default', stageId: 'stage-novo', initialValue: 2500 } }
     ],
-    executionCount: 247,
-    lastExecutedAt: new Date(Date.now() - 1000 * 60 * 15).toISOString()
+    executionCount: 0,
+    lastExecutedAt: undefined
   },
   {
     id: 'auto-2',
@@ -812,8 +475,8 @@ const INITIAL_AUTOMATIONS: AutomationRule[] = [
       { type: 'move_lead', config: { stageId: 'stage-proposta' } },
       { type: 'add_tag', config: { tag: 'Proposta Solicitada' } }
     ],
-    executionCount: 89,
-    lastExecutedAt: new Date(Date.now() - 1000 * 60 * 120).toISOString()
+    executionCount: 0,
+    lastExecutedAt: undefined
   },
   {
     id: 'auto-3',
@@ -825,8 +488,8 @@ const INITIAL_AUTOMATIONS: AutomationRule[] = [
     actions: [
       { type: 'trigger_webhook', config: { event: 'lead.won' } }
     ],
-    executionCount: 32,
-    lastExecutedAt: new Date(Date.now() - 1000 * 60 * 60 * 24).toISOString()
+    executionCount: 0,
+    lastExecutedAt: undefined
   }
 ];
 
@@ -834,9 +497,9 @@ const INITIAL_CHATBOT: ChatbotConfig = {
   enabled: true,
   aiEnabled: true,
   aiModel: 'gemini-2.5-flash',
-  aiPrompt: 'Você é a Sofia, consultora virtual especialista da WA Connect. Seja cordial, profissional, ágil e responda em português brasileiro de forma concisa. Temos suporte tanto à Cloud API oficial da Meta quanto a conexões Baileys. Se o cliente solicitar agendamento, indique nosso Flow de agendamento.',
-  welcomeMessage: 'Olá! Bem-vindo à WA Connect. Como podemos te ajudar hoje?\n\n1️⃣ Conhecer Catálogo de Planos\n2️⃣ Agendar Demonstração Oficial Meta Cloud API\n3️⃣ Falar com um Atendente Humano\n4️⃣ Suporte Técnico',
-  outOfOfficeMessage: 'Nosso horário de atendimento comercial é de segunda a sexta, das 09h às 18h. Deixe sua mensagem ou preencha nosso formulário interativo!',
+  aiPrompt: 'Você é a Sofia, consultora virtual especialista da WA Connect. Seja cordial, profissional, ágil e responda em português brasileiro de forma concisa. Temos suporte a conexões Baileys. Se o cliente solicitar agendamento, indique nosso formulário de contato.',
+  welcomeMessage: 'Olá! Bem-vindo à WA Connect. Como podemos te ajudar hoje?\n\n1️⃣ Conhecer Catálogo de Planos\n2️⃣ Falar com um Atendente Humano\n3️⃣ Suporte Técnico',
+  outOfOfficeMessage: 'Nosso horário de atendimento comercial é de segunda a sexta, das 09h às 18h. Deixe sua mensagem ou preencha nosso formulário de contato!',
   businessHours: {
     enabled: true,
     start: '09:00',
@@ -848,28 +511,20 @@ const INITIAL_CHATBOT: ChatbotConfig = {
       id: 'opt-1',
       key: '1',
       title: 'Planos e Catálogo',
-      response: 'Nossos planos iniciam em R$ 197/mês no modelo Baileys e R$ 497/mês no modelo Meta Cloud API Oficial com WABA verificada. Deseja que eu envie o catálogo de produtos no chat?'
+      response: 'Nossos planos iniciam em R$ 197/mês no modelo Baileys. Deseja que eu envie o catálogo de produtos no chat?'
     },
     {
       id: 'opt-2',
       key: '2',
-      title: 'Agendar Demonstração',
-      response: 'Perfeito! Por favor, toque no formulário abaixo para escolher a data e horário ideal para seu time.',
-      action: 'send_flow',
-      flowId: 'flow-agendamento'
-    },
-    {
-      id: 'opt-3',
-      key: '3',
       title: 'Falar com Atendente',
       response: 'Com certeza! Estou transferindo seu atendimento para nossa equipe agora mesmo.',
       action: 'human_transfer'
     },
     {
-      id: 'opt-4',
-      key: '4',
+      id: 'opt-3',
+      key: '3',
       title: 'Suporte Técnico',
-      response: 'Para suporte da sua WABA Meta Cloud API ou instância Baileys, informe o ID da sua instância.'
+      response: 'Para suporte da sua instância Baileys, informe o ID da sua instância.'
     }
   ]
 };
@@ -905,87 +560,16 @@ const INITIAL_LOGS: SystemLogEntry[] = [
   {
     id: 'log-1',
     level: 'info',
-    module: 'cloud_api',
-    message: 'WABA Meta Oficial conectada com sucesso (Tier: 10k msgs/dia, Qualidade: GREEN).',
+    module: 'baileys',
+    message: 'Plataforma WA Connect inicializada com suporte a conexões Baileys.',
     timestamp: new Date(Date.now() - 1000 * 60 * 240).toISOString()
   },
   {
     id: 'log-2',
     level: 'info',
-    module: 'baileys',
-    message: 'Instância "Vendas Matriz" autenticada com sucesso no Baileys socket.',
-    timestamp: new Date(Date.now() - 1000 * 60 * 180).toISOString()
-  },
-  {
-    id: 'log-3',
-    level: 'info',
     module: 'campaign',
-    message: 'Campanha "Disparo de Oferta Especial Cloud API" concluída com 96.8% de entrega.',
+    message: 'Sistema de campanhas Baileys carregado.',
     timestamp: new Date(Date.now() - 1000 * 60 * 120).toISOString()
-  }
-];
-
-const INITIAL_WABA_PHONES: WabaPhoneNumber[] = [
-  {
-    id: 'waba-num-1',
-    wabaId: 'waba_102938475620192',
-    phoneNumberId: 'phone_id_998877665544',
-    displayPhoneNumber: '+55 11 3090-8800',
-    verifiedName: 'WA Connect Soluções Ltda',
-    status: 'active',
-    inboundCapable: true,
-    inboundStatus: 'enabled',
-    inboundWebhookUrl: '/webhook/meta',
-    throughputLimit: '250 msgs/s',
-    qualityRating: 'GREEN',
-    messagingLimit: 'TIER_10K',
-    linkedBaileysInstanceId: 'inst-vendas',
-    profileName: 'WA Connect Comercial',
-    profilePicUrl: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150&auto=format&fit=crop&q=80',
-    profileDescription: 'Atendimento comercial oficial WA Connect • Seg a Sex das 09h às 18h.',
-    lastBaileysSyncAt: new Date(Date.now() - 1000 * 60 * 45).toISOString(),
-    createdAt: '2026-10-15T08:00:00Z',
-    updatedAt: new Date().toISOString()
-  },
-  {
-    id: 'waba-num-2',
-    wabaId: 'waba_102938475620192',
-    phoneNumberId: 'phone_id_998877665545',
-    displayPhoneNumber: '+55 11 3090-8810',
-    verifiedName: 'WA Connect Suporte N1',
-    status: 'active',
-    inboundCapable: true,
-    inboundStatus: 'enabled',
-    inboundWebhookUrl: '/webhook/meta',
-    throughputLimit: '80 msgs/s',
-    qualityRating: 'GREEN',
-    messagingLimit: 'TIER_1K',
-    linkedBaileysInstanceId: 'inst-suporte',
-    profileName: 'Central de Suporte',
-    profilePicUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-    profileDescription: 'Suporte técnico especializado e acompanhamento de chamados.',
-    lastBaileysSyncAt: new Date(Date.now() - 1000 * 60 * 180).toISOString(),
-    createdAt: '2026-10-20T09:00:00Z',
-    updatedAt: new Date().toISOString()
-  },
-  {
-    id: 'waba-num-3',
-    wabaId: 'waba_102938475620192',
-    phoneNumberId: 'phone_id_998877665546',
-    displayPhoneNumber: '+55 11 3090-8899',
-    verifiedName: 'WA Connect Notificações',
-    status: 'inactive',
-    inboundCapable: false,
-    inboundStatus: 'disabled',
-    throughputLimit: '80 msgs/s',
-    qualityRating: 'YELLOW',
-    messagingLimit: 'TIER_1K',
-    linkedBaileysInstanceId: 'inst-vendas',
-    profileName: 'WA Connect Alertas',
-    profilePicUrl: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&auto=format&fit=crop&q=80',
-    profileDescription: 'Canal exclusivo para envio de notificações transacionais e faturas.',
-    createdAt: '2026-11-01T14:00:00Z',
-    updatedAt: new Date().toISOString()
   }
 ];
 
@@ -1016,10 +600,8 @@ class DatabaseService {
           .prepare(`SELECT data_json FROM chatbot_config WHERE id = 'default'`)
           .get() as { data_json: string } | undefined;
 
-        const wabaPhones = this.readJsonRows<WabaPhoneNumber>('waba_phone_numbers');
         const loaded: DatabaseSchema = {
           instances: existingInstances,
-          wabaPhoneNumbers: wabaPhones.length > 0 ? wabaPhones : INITIAL_WABA_PHONES,
           contacts: this.readJsonRows<Contact>('contacts'),
           conversations: this.readJsonRows<Conversation>('conversations'),
           messages: this.readJsonRows<ChatMessage>('messages'),
@@ -1035,107 +617,33 @@ class DatabaseService {
           apiKeys: this.readJsonRows<ApiKey>('api_keys'),
           logs: this.readJsonRows<SystemLogEntry>('system_logs'),
           products: this.readJsonRows<ProductItem>('products'),
-          templates: this.readJsonRows<WhatsAppTemplate>('templates'),
-          flows: this.readJsonRows<WhatsAppFlow>('flows'),
           campaigns: this.readJsonRows<Campaign>('campaigns')
         };
-
-        if (wabaPhones.length === 0) {
-          this.syncAllToSqlite(loaded);
-        }
         return loaded;
       }
     } catch (err) {
-      console.error('[SQLite] Failed reading tables, falling back to migration/seeds:', err);
+      console.error('[SQLite] Failed reading tables, falling back to seeds:', err);
     }
 
-    // Attempt automatic migration from legacy JSON file if present
-    let initialData: DatabaseSchema | null = null;
-    try {
-      if (fs.existsSync(LEGACY_JSON_FILE)) {
-        const fileContent = fs.readFileSync(LEGACY_JSON_FILE, 'utf-8');
-        const parsed = JSON.parse(fileContent);
-        const migratedInstances: WhatsAppInstance[] = (parsed.instances || INITIAL_INSTANCES).map((inst: any) => ({
-          ...inst,
-          provider: inst.provider || 'baileys',
-          uptimeSeconds: inst.uptimeSeconds ?? 0,
-          messagesSent: inst.messagesSent ?? 0,
-          messagesReceived: inst.messagesReceived ?? 0,
-          createdAt: inst.createdAt || new Date().toISOString(),
-          updatedAt: inst.updatedAt || new Date().toISOString()
-        }));
-
-        if (!migratedInstances.some(i => i.provider === 'cloud_api')) {
-          migratedInstances.unshift(INITIAL_INSTANCES[0]);
-        }
-
-        const migratedContacts: Contact[] = (parsed.contacts || INITIAL_CONTACTS).map((c: any) => ({
-          ...c,
-          optInStatus: c.optInStatus || 'OPT_IN',
-          tags: c.tags || [],
-          source: c.source || 'WhatsApp',
-          createdAt: c.createdAt || new Date().toISOString(),
-          lastInteractionAt: c.lastInteractionAt || new Date().toISOString()
-        }));
-
-        const migratedConversations: Conversation[] = (parsed.conversations || INITIAL_CONVERSATIONS).map((conv: any) => ({
-          ...conv,
-          tags: conv.tags || [],
-          isWindowOpen: conv.isWindowOpen ?? true
-        }));
-
-        initialData = {
-          instances: migratedInstances,
-          wabaPhoneNumbers: parsed.wabaPhoneNumbers || INITIAL_WABA_PHONES,
-          contacts: migratedContacts,
-          conversations: migratedConversations,
-          messages: parsed.messages || INITIAL_MESSAGES,
-          pipelines: parsed.pipelines || [INITIAL_PIPELINE],
-          leads: parsed.leads || INITIAL_LEADS,
-          automations: parsed.automations || INITIAL_AUTOMATIONS,
-          chatbot: parsed.chatbot || INITIAL_CHATBOT,
-          webhooks: parsed.webhooks || INITIAL_WEBHOOKS,
-          webhookLogs: parsed.webhookLogs || [],
-          users: parsed.users || INITIAL_USERS,
-          authUsers: parsed.authUsers || INITIAL_AUTH_USERS,
-          authSessions: parsed.authSessions || [],
-          apiKeys: parsed.apiKeys || INITIAL_API_KEYS,
-          logs: parsed.logs || INITIAL_LOGS,
-          products: parsed.products || INITIAL_PRODUCTS,
-          templates: parsed.templates || INITIAL_TEMPLATES,
-          flows: parsed.flows || INITIAL_FLOWS,
-          campaigns: parsed.campaigns || INITIAL_CAMPAIGNS
-        };
-        console.log('[SQLite] Dados existentes de waconnect_db.json migrados automaticamente para SQLite.');
-      }
-    } catch (err) {
-      console.error('[SQLite] Legacy JSON migration warning:', err);
-    }
-
-    if (!initialData) {
-      initialData = {
-        instances: INITIAL_INSTANCES,
-        wabaPhoneNumbers: INITIAL_WABA_PHONES,
-        contacts: INITIAL_CONTACTS,
-        conversations: INITIAL_CONVERSATIONS,
-        messages: INITIAL_MESSAGES,
-        pipelines: [INITIAL_PIPELINE],
-        leads: INITIAL_LEADS,
-        automations: INITIAL_AUTOMATIONS,
-        chatbot: INITIAL_CHATBOT,
-        webhooks: INITIAL_WEBHOOKS,
-        webhookLogs: [],
-        users: INITIAL_USERS,
-        authUsers: INITIAL_AUTH_USERS,
-        authSessions: [],
-        apiKeys: INITIAL_API_KEYS,
-        logs: INITIAL_LOGS,
-        products: INITIAL_PRODUCTS,
-        templates: INITIAL_TEMPLATES,
-        flows: INITIAL_FLOWS,
-        campaigns: INITIAL_CAMPAIGNS
-      };
-    }
+    const initialData: DatabaseSchema = {
+      instances: INITIAL_INSTANCES,
+      contacts: INITIAL_CONTACTS,
+      conversations: INITIAL_CONVERSATIONS,
+      messages: INITIAL_MESSAGES,
+      pipelines: [INITIAL_PIPELINE],
+      leads: INITIAL_LEADS,
+      automations: INITIAL_AUTOMATIONS,
+      chatbot: INITIAL_CHATBOT,
+      webhooks: INITIAL_WEBHOOKS,
+      webhookLogs: [],
+      users: INITIAL_USERS,
+      authUsers: INITIAL_AUTH_USERS,
+      authSessions: [],
+      apiKeys: INITIAL_API_KEYS,
+      logs: INITIAL_LOGS,
+      products: INITIAL_PRODUCTS,
+      campaigns: INITIAL_CAMPAIGNS
+    };
 
     this.syncAllToSqlite(initialData);
     return initialData;
@@ -1151,7 +659,6 @@ class DatabaseService {
 
       this.sqliteDb.exec(`
         DELETE FROM instances;
-        DELETE FROM waba_phone_numbers;
         DELETE FROM contacts;
         DELETE FROM conversations;
         DELETE FROM messages;
@@ -1167,14 +674,12 @@ class DatabaseService {
         DELETE FROM api_keys;
         DELETE FROM system_logs;
         DELETE FROM products;
-        DELETE FROM templates;
-        DELETE FROM flows;
         DELETE FROM campaigns;
       `);
 
       const insInstance = this.sqliteDb.prepare(`
-        INSERT INTO instances (id, name, provider, phone, status, waba_id, phone_number_id, is_official_verified, quality_rating, messaging_limit, profile_name, profile_pic_url, data_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO instances (id, name, provider, phone, status, qr_code, pairing_code, profile_name, profile_pic_url, battery_level, uptime_seconds, created_at, updated_at, last_connected_at, failure_reason, messages_sent, messages_received, data_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const i of data.instances) {
         insInstance.run(
@@ -1183,44 +688,19 @@ class DatabaseService {
           i.provider || 'baileys',
           i.phone ?? null,
           i.status || 'disconnected',
-          i.wabaId ?? null,
-          i.phoneNumberId ?? null,
-          i.isOfficialVerified ? 1 : 0,
-          i.qualityRating ?? null,
-          i.messagingLimit ?? null,
+          i.qrCode ?? null,
+          i.pairingCode ?? null,
           i.profileName ?? null,
           i.profilePicUrl ?? null,
-          JSON.stringify(i),
+          i.batteryLevel ?? null,
+          i.uptimeSeconds ?? 0,
           i.createdAt || new Date().toISOString(),
-          i.updatedAt || new Date().toISOString()
-        );
-      }
-
-      const insWabaPhone = this.sqliteDb.prepare(`
-        INSERT INTO waba_phone_numbers (id, waba_id, phone_number_id, display_phone_number, verified_name, status, inbound_capable, inbound_status, throughput_limit, quality_rating, messaging_limit, linked_baileys_instance_id, profile_name, profile_pic_url, profile_description, last_baileys_sync_at, data_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const p of data.wabaPhoneNumbers) {
-        insWabaPhone.run(
-          p.id,
-          p.wabaId,
-          p.phoneNumberId,
-          p.displayPhoneNumber,
-          p.verifiedName,
-          p.status || 'active',
-          p.inboundCapable ? 1 : 0,
-          p.inboundStatus || 'enabled',
-          p.throughputLimit || '80 msgs/s',
-          p.qualityRating || 'GREEN',
-          p.messagingLimit || 'TIER_1K',
-          p.linkedBaileysInstanceId ?? null,
-          p.profileName || p.verifiedName,
-          p.profilePicUrl ?? null,
-          p.profileDescription ?? null,
-          p.lastBaileysSyncAt ?? null,
-          JSON.stringify(p),
-          p.createdAt || new Date().toISOString(),
-          p.updatedAt || new Date().toISOString()
+          i.updatedAt || new Date().toISOString(),
+          i.lastConnectedAt ?? null,
+          i.failureReason ?? null,
+          i.messagesSent ?? 0,
+          i.messagesReceived ?? 0,
+          JSON.stringify(i)
         );
       }
 
@@ -1379,16 +859,6 @@ class DatabaseService {
         insProd.run(pr.id, pr.title || '', pr.sku || '', pr.price ?? 0, pr.inStock ? 1 : 0, JSON.stringify(pr));
       }
 
-      const insTpl = this.sqliteDb.prepare(`INSERT INTO templates (id, name, category, status, data_json) VALUES (?, ?, ?, ?, ?)`);
-      for (const t of data.templates) {
-        insTpl.run(t.id, t.name || '', t.category || 'UTILITY', t.status || 'APPROVED', JSON.stringify(t));
-      }
-
-      const insFlow = this.sqliteDb.prepare(`INSERT INTO flows (id, name, category, status, data_json) VALUES (?, ?, ?, ?, ?)`);
-      for (const f of data.flows) {
-        insFlow.run(f.id, f.name || '', f.category || 'custom', f.status || 'PUBLISHED', JSON.stringify(f));
-      }
-
       const insCamp = this.sqliteDb.prepare(`INSERT INTO campaigns (id, name, status, instance_id, data_json) VALUES (?, ?, ?, ?, ?)`);
       for (const cp of data.campaigns) {
         insCamp.run(cp.id, cp.name || '', cp.status || 'draft', cp.instanceId || '', JSON.stringify(cp));
@@ -1396,11 +866,7 @@ class DatabaseService {
 
       this.sqliteDb.exec('COMMIT');
     } catch (err) {
-      try {
-        this.sqliteDb.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
+      try { this.sqliteDb.exec('ROLLBACK'); } catch { /* ignore */ }
       console.error('[SQLite] Error persisting state:', err);
     }
   }
@@ -1416,67 +882,26 @@ class DatabaseService {
 
   createInstance(params: {
     name: string;
-    provider?: 'baileys' | 'cloud_api';
+    provider?: 'baileys';
     id?: string;
-    wabaId?: string;
-    phoneNumberId?: string;
     phone?: string;
-    accessToken?: string;
   }): WhatsAppInstance {
-    const provider = params.provider || 'baileys';
-    const id = params.id || `inst-${provider}-${Date.now().toString(36)}`;
+    const id = params.id || `inst-baileys-${Date.now().toString(36)}`;
     const instance: WhatsAppInstance = {
       id,
       name: params.name,
-      provider,
-      phone: params.phone || (provider === 'cloud_api' ? '551130908800' : undefined),
-      status: provider === 'cloud_api' ? 'connected' : 'disconnected',
-      uptimeSeconds: provider === 'cloud_api' ? 120 : 0,
+      provider: 'baileys',
+      phone: params.phone,
+      status: 'disconnected',
+      uptimeSeconds: 0,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       messagesSent: 0,
-      messagesReceived: 0,
-      batteryLevel: 100,
-      wabaId: params.wabaId,
-      phoneNumberId: params.phoneNumberId,
-      accessTokenMasked: params.accessToken ? `${params.accessToken.slice(0, 7)}...${params.accessToken.slice(-4)}` : undefined,
-      qualityRating: provider === 'cloud_api' ? 'GREEN' : undefined,
-      messagingLimit: provider === 'cloud_api' ? 'TIER_1K' : undefined,
-      isOfficialVerified: provider === 'cloud_api'
+      messagesReceived: 0
     };
     this.data.instances.push(instance);
-
-    if (provider === 'cloud_api' && params.wabaId && params.phoneNumberId) {
-      const exists = this.data.wabaPhoneNumbers.some(
-        p => p.wabaId === params.wabaId && p.phoneNumberId === params.phoneNumberId
-      );
-      if (!exists) {
-        const cleanPhone = (instance.phone || '551130908800').replace(/\D/g, '');
-        const now = new Date().toISOString();
-        this.data.wabaPhoneNumbers.unshift({
-          id: `waba-num-${Date.now().toString(36)}`,
-          wabaId: params.wabaId,
-          phoneNumberId: params.phoneNumberId,
-          displayPhoneNumber: `+${cleanPhone}`,
-          verifiedName: params.name,
-          status: 'active',
-          inboundCapable: true,
-          inboundStatus: 'enabled',
-          inboundWebhookUrl: '/webhook/meta',
-          throughputLimit: '80 msgs/s',
-          qualityRating: 'GREEN',
-          messagingLimit: 'TIER_1K',
-          profileName: params.name,
-          profilePicUrl: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150&auto=format&fit=crop&q=80',
-          profileDescription: 'Canal oficial WhatsApp Business.',
-          createdAt: now,
-          updatedAt: now
-        });
-      }
-    }
-
     this.saveData();
-    this.addLog('info', provider === 'cloud_api' ? 'cloud_api' : 'baileys', `Nova instância criada: ${params.name} (${id}) [${provider.toUpperCase()}]`);
+    this.addLog('info', 'baileys', `Nova instância criada: ${params.name} (${id})`);
     return instance;
   }
 
@@ -1555,7 +980,6 @@ class DatabaseService {
 
   // --- Conversations ---
   getConversations(): Conversation[] {
-    // Dynamically check 24h window
     const now = Date.now();
     return this.data.conversations.map(conv => {
       let isWindowOpen = true;
@@ -1564,10 +988,7 @@ class DatabaseService {
         const diffHours = (now - lastMsgTime) / (1000 * 60 * 60);
         isWindowOpen = diffHours < 24;
       }
-      return {
-        ...conv,
-        isWindowOpen
-      };
+      return { ...conv, isWindowOpen };
     });
   }
 
@@ -1590,7 +1011,7 @@ class DatabaseService {
         unreadCount: 1,
         status: 'open',
         assignedAgentId: contact.assignedAgentId || 'user-2',
-        assignedAgentName: 'Marina Fontes',
+        assignedAgentName: 'Maria Oliveira',
         tags: contact.tags,
         lastMessage: '',
         lastMessageTimestamp: now.toISOString(),
@@ -1625,7 +1046,6 @@ class DatabaseService {
     };
     this.data.messages.push(newMsg);
 
-    // Update conversation last message & counter
     const conv = this.data.conversations.find(c => c.id === newMsg.conversationId);
     if (conv) {
       conv.lastMessage = newMsg.content || `[${newMsg.type}]`;
@@ -1638,7 +1058,6 @@ class DatabaseService {
       }
     }
 
-    // Update instance stats
     const inst = this.data.instances.find(i => i.id === newMsg.instanceId);
     if (inst) {
       if (newMsg.fromMe) inst.messagesSent++;
@@ -1687,67 +1106,7 @@ class DatabaseService {
     return false;
   }
 
-  // --- Templates ---
-  getTemplates(): WhatsAppTemplate[] {
-    return this.data.templates;
-  }
-
-  getTemplate(id: string): WhatsAppTemplate | undefined {
-    return this.data.templates.find(t => t.id === id);
-  }
-
-  createTemplate(template: Omit<WhatsAppTemplate, 'id' | 'status' | 'qualityRating' | 'lastUpdated'>): WhatsAppTemplate {
-    const newTpl: WhatsAppTemplate = {
-      id: `tpl-${Date.now().toString(36)}`,
-      status: 'APPROVED', // In sandbox / cloud API mock, automatically approve
-      qualityRating: 'HIGH',
-      lastUpdated: new Date().toISOString(),
-      ...template
-    };
-    this.data.templates.unshift(newTpl);
-    this.saveData();
-    this.addLog('info', 'cloud_api', `Template submetido à Meta: "${newTpl.name}" (${newTpl.category})`);
-    return newTpl;
-  }
-
-  deleteTemplate(id: string): boolean {
-    const len = this.data.templates.length;
-    this.data.templates = this.data.templates.filter(t => t.id !== id);
-    if (this.data.templates.length !== len) {
-      this.saveData();
-      return true;
-    }
-    return false;
-  }
-
-  // --- WhatsApp Flows ---
-  getFlows(): WhatsAppFlow[] {
-    return this.data.flows;
-  }
-
-  createFlow(flow: Omit<WhatsAppFlow, 'id' | 'createdAt'>): WhatsAppFlow {
-    const newFlow: WhatsAppFlow = {
-      id: `flow-${Date.now().toString(36)}`,
-      createdAt: new Date().toISOString(),
-      ...flow
-    };
-    this.data.flows.unshift(newFlow);
-    this.saveData();
-    this.addLog('info', 'cloud_api', `Novo WhatsApp Flow publicado: "${newFlow.name}"`);
-    return newFlow;
-  }
-
-  deleteFlow(id: string): boolean {
-    const len = this.data.flows.length;
-    this.data.flows = this.data.flows.filter(f => f.id !== id);
-    if (this.data.flows.length !== len) {
-      this.saveData();
-      return true;
-    }
-    return false;
-  }
-
-  // --- Campaigns ---
+  // --- Campaigns (Baileys) ---
   getCampaigns(): Campaign[] {
     return this.data.campaigns;
   }
@@ -1799,7 +1158,7 @@ class DatabaseService {
       value: Number(leadData.value) || 0,
       priority: leadData.priority || 'medium',
       assignedAgentId: leadData.assignedAgentId || 'user-2',
-      assignedAgentName: leadData.assignedAgentName || 'Marina Fontes',
+      assignedAgentName: leadData.assignedAgentName || 'Maria Oliveira',
       returnDate: leadData.returnDate,
       tags: leadData.tags || ['Lead'],
       notes: leadData.notes || '',
@@ -1950,7 +1309,7 @@ class DatabaseService {
     return this.data.webhookLogs;
   }
 
-  // --- Users & Api Keys ---
+  // --- Users ---
   getUsers(): SystemUser[] {
     return this.data.users;
   }
@@ -1968,12 +1327,17 @@ class DatabaseService {
     return this.data.authUsers.find(u => u.email === email);
   }
 
+  hasAnyAuthUser(): boolean {
+    return this.data.authUsers.length > 0;
+  }
+
   createAuthUser(data: {
     name: string;
     email: string;
     password: string;
     role?: UserRole;
     avatar?: string;
+    mustChangePassword?: boolean;
   }): AuthUser {
     const user: AuthUser = {
       id: `auth-user-${Date.now().toString(36)}`,
@@ -1984,7 +1348,8 @@ class DatabaseService {
       avatar: data.avatar,
       passwordHash: hashPassword(data.password),
       createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      updatedAt: new Date().toISOString(),
+      mustChangePassword: data.mustChangePassword ?? false
     };
     this.data.authUsers.push(user);
     this.saveData();
@@ -1997,6 +1362,17 @@ class DatabaseService {
     this.data.authUsers[idx] = { ...this.data.authUsers[idx], ...updates, updatedAt: new Date().toISOString() };
     this.saveData();
     return this.data.authUsers[idx];
+  }
+
+  deleteAuthUser(id: string): boolean {
+    const initialLen = this.data.authUsers.length;
+    this.data.authUsers = this.data.authUsers.filter(u => u.id !== id);
+    this.data.authSessions = this.data.authSessions.filter(s => s.userId !== id);
+    if (this.data.authUsers.length !== initialLen) {
+      this.saveData();
+      return true;
+    }
+    return false;
   }
 
   verifyPassword(email: string, password: string): AuthUser | null {
@@ -2069,25 +1445,7 @@ class DatabaseService {
     }
   }
 
-  updateAuthUserLastLoginNoSave(userId: string): void {
-    const user = this.data.authUsers.find(u => u.id === userId);
-    if (user) {
-      user.lastLoginAt = new Date().toISOString();
-    }
-  }
-
-  deleteAuthUser(id: string): boolean {
-    const initialLen = this.data.authUsers.length;
-    this.data.authUsers = this.data.authUsers.filter(u => u.id !== id);
-    // Also delete associated sessions
-    this.data.authSessions = this.data.authSessions.filter(s => s.userId !== id);
-    if (this.data.authUsers.length !== initialLen) {
-      this.saveData();
-      return true;
-    }
-    return false;
-  }
-
+  // --- Api Keys ---
   getApiKeys(): ApiKey[] {
     return this.data.apiKeys;
   }
@@ -2140,20 +1498,6 @@ class DatabaseService {
     return log;
   }
 
-  addLogNoSave(level: 'info' | 'warn' | 'error', module: SystemLogEntry['module'], message: string, details?: any): SystemLogEntry {
-    const log: SystemLogEntry = {
-      id: `log-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 5)}`,
-      level,
-      module,
-      message,
-      details,
-      timestamp: new Date().toISOString()
-    };
-    this.data.logs.unshift(log);
-    if (this.data.logs.length > 200) this.data.logs.pop();
-    return log;
-  }
-
   // Public method to persist all in-memory changes to SQLite
   persist(): void {
     this.saveData();
@@ -2170,10 +1514,7 @@ class DatabaseService {
     const totalPipelineValue = this.data.leads.reduce((acc, l) => acc + (l.value || 0), 0);
     const totalContacts = this.data.contacts.length;
     const connectedInstances = this.data.instances.filter(i => i.status === 'connected').length;
-    const cloudApiInstances = this.data.instances.filter(i => i.provider === 'cloud_api').length;
-    const baileysInstances = this.data.instances.filter(i => i.provider === 'baileys').length;
 
-    // Stages grouping
     const stageMap: Record<string, { count: number; value: number }> = {};
     INITIAL_PIPELINE.stages.forEach(s => { stageMap[s.id] = { count: 0, value: 0 }; });
     this.data.leads.forEach(l => {
@@ -2189,16 +1530,6 @@ class DatabaseService {
       count: stageMap[s.id]?.count || 0,
       value: stageMap[s.id]?.value || 0
     }));
-
-    const dailyMessages = [
-      { date: 'Segunda', sent: 320, received: 450 },
-      { date: 'Terça', sent: 480, received: 610 },
-      { date: 'Quarta', sent: 590, received: 720 },
-      { date: 'Quinta', sent: 640, received: 830 },
-      { date: 'Sexta', sent: 710, received: 940 },
-      { date: 'Sábado', sent: 230, received: 310 },
-      { date: 'Hoje', sent: Math.round(totalSent * 0.18), received: Math.round(totalReceived * 0.22) }
-    ];
 
     const conversionRate = totalLeads > 0 ? Math.round((convertedLeads / totalLeads) * 100) : 0;
 
@@ -2219,100 +1550,29 @@ class DatabaseService {
       totalPipelineValue,
       totalContacts,
       connectedInstances,
-      cloudApiInstances,
-      baileysInstances,
       todaySent: Math.round(totalSent * 0.18),
       todayReceived: Math.round(totalReceived * 0.22),
       conversionRate,
-      dailyMessages,
+      dailyMessages: [
+        { date: 'Segunda', sent: 320, received: 450 },
+        { date: 'Terça', sent: 480, received: 610 },
+        { date: 'Quarta', sent: 590, received: 720 },
+        { date: 'Quinta', sent: 640, received: 830 },
+        { date: 'Sexta', sent: 710, received: 940 },
+        { date: 'Sábado', sent: 230, received: 310 },
+        { date: 'Hoje', sent: Math.round(totalSent * 0.18), received: Math.round(totalReceived * 0.22) }
+      ],
       leadsByStage,
       agentPerformance
     };
   }
 
-  // --- WABA Phone Numbers ---
-  getWabaPhoneNumbers(wabaId?: string): WabaPhoneNumber[] {
-    if (wabaId) {
-      return this.data.wabaPhoneNumbers.filter(p => p.wabaId === wabaId);
-    }
-    return this.data.wabaPhoneNumbers;
-  }
-
-  getWabaPhoneNumber(id: string): WabaPhoneNumber | undefined {
-    return this.data.wabaPhoneNumbers.find(p => p.id === id);
-  }
-
-  createWabaPhoneNumber(params: {
-    wabaId: string;
-    phoneNumberId: string;
-    displayPhoneNumber: string;
-    verifiedName: string;
-    status?: 'active' | 'inactive';
-    inboundCapable?: boolean;
-    throughputLimit?: string;
-    qualityRating?: WabaPhoneNumber['qualityRating'];
-    messagingLimit?: WabaPhoneNumber['messagingLimit'];
-    linkedBaileysInstanceId?: string;
-    profileName?: string;
-    profilePicUrl?: string;
-    profileDescription?: string;
-  }): WabaPhoneNumber {
-    const now = new Date().toISOString();
-    const inboundCapable = params.inboundCapable !== undefined ? params.inboundCapable : true;
-    const item: WabaPhoneNumber = {
-      id: `waba-num-${Date.now().toString(36)}`,
-      wabaId: params.wabaId,
-      phoneNumberId: params.phoneNumberId,
-      displayPhoneNumber: params.displayPhoneNumber,
-      verifiedName: params.verifiedName,
-      status: params.status || 'active',
-      inboundCapable,
-      inboundStatus: inboundCapable ? 'enabled' : 'disabled',
-      inboundWebhookUrl: inboundCapable ? '/webhook/meta' : undefined,
-      throughputLimit: params.throughputLimit || '80 msgs/s',
-      qualityRating: params.qualityRating || 'GREEN',
-      messagingLimit: params.messagingLimit || 'TIER_1K',
-      linkedBaileysInstanceId: params.linkedBaileysInstanceId,
-      profileName: params.profileName || params.verifiedName,
-      profilePicUrl: params.profilePicUrl || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150&auto=format&fit=crop&q=80',
-      profileDescription: params.profileDescription || 'Canal oficial de atendimento WhatsApp Business.',
-      createdAt: now,
-      updatedAt: now
-    };
-    this.data.wabaPhoneNumbers.unshift(item);
-    this.saveData();
-    this.addLog('info', 'cloud_api', `Número ${item.displayPhoneNumber} vinculado à conta WABA ${item.wabaId}`);
-    return item;
-  }
-
-  updateWabaPhoneNumber(id: string, updates: Partial<WabaPhoneNumber>): WabaPhoneNumber | null {
-    const idx = this.data.wabaPhoneNumbers.findIndex(p => p.id === id);
-    if (idx === -1) return null;
-    this.data.wabaPhoneNumbers[idx] = {
-      ...this.data.wabaPhoneNumbers[idx],
-      ...updates,
-      updatedAt: new Date().toISOString()
-    };
-    this.saveData();
-    return this.data.wabaPhoneNumbers[idx];
-  }
-
-  deleteWabaPhoneNumber(id: string): boolean {
-    const before = this.data.wabaPhoneNumbers.length;
-    this.data.wabaPhoneNumbers = this.data.wabaPhoneNumbers.filter(p => p.id !== id);
-    if (this.data.wabaPhoneNumbers.length !== before) {
-      this.saveData();
-      return true;
-    }
-    return false;
-  }
-
   // --- SQLite Diagnostics & Auto-Installer ---
-  getSqliteDiagnostics(): SqliteEnvironmentInfo {
+  getSqliteDiagnostics() {
     return buildSqliteDiagnostics(this.sqliteDb, this.sqlitePath, this.envInfo);
   }
 
-  reinitializeSqlite(): SqliteEnvironmentInfo {
+  reinitializeSqlite() {
     applySqliteSchema(this.sqliteDb, this.envInfo);
     this.syncAllToSqlite(this.data);
     this.addLog('info', 'crm', `Banco SQLite reverificado para ambiente ${this.envInfo.osLabel}`);

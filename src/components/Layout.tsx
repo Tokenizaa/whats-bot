@@ -139,10 +139,10 @@ export const Layout: React.FC<LayoutProps> = ({
         items: [
           {
             id: 'instances',
-            label: 'Instâncias',
+            label: 'Conexões WhatsApp',
             icon: Smartphone,
             meta: `${activeInstancesCount}/${instances.length}`,
-            highlightMeta: activeInstancesCount > 0,
+            highlightMeta: activeInstancesCount > 0
           },
           { id: 'automations', label: 'Automações', icon: Zap },
           { id: 'chatbot', label: 'Chatbot IA', icon: Bot },

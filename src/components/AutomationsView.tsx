@@ -92,20 +92,17 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     lead_created: 'Novo Lead Criado no CRM',
     lead_stage_changed: 'Lead Movido de Etapa no Funil',
     no_response_timeout: 'Tempo Sem Resposta (Inatividade)',
-    webhook_received: 'Webhook Externo Recebido',
-    flow_completed: 'Formulário Flow Respondido'
+    webhook_received: 'Webhook Externo Recebido'
   };
 
   const actionLabels: Record<AutomationAction, string> = {
     send_message: 'Enviar Mensagem WhatsApp',
-    send_template: 'Disparar Template Oficial Meta',
     send_interactive: 'Enviar Mensagem Interativa',
     add_tag: 'Adicionar Etiqueta (Tag)',
     create_lead: 'Criar Oportunidade no Funil',
     move_lead: 'Mover Lead de Etapa no CRM',
     assign_agent: 'Atribuir Atendente Responsável',
-    trigger_webhook: 'Disparar Webhook para Sistema Externo',
-    trigger_ai_agent: 'Ativar Copilot IA para Resposta'
+    trigger_webhook: 'Disparar Webhook para Sistema Externo'
   };
 
   return (

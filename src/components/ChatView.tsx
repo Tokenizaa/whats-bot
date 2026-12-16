@@ -31,16 +31,14 @@ import {
   Radio,
   AlertTriangle
 } from 'lucide-react';
-import { 
-  Conversation, 
-  ChatMessage, 
-  Contact, 
-  Lead, 
-  WhatsAppInstance, 
-  SystemUser, 
-  ProductItem, 
-  WhatsAppTemplate, 
-  WhatsAppFlow 
+import {
+  Conversation,
+  ChatMessage,
+  Contact,
+  Lead,
+  WhatsAppInstance,
+  SystemUser,
+  ProductItem
 } from '../types';
 import { api } from '../services/api';
 import { SafeAvatar, resolveProductImageSrc } from './SafeMedia';
@@ -53,8 +51,6 @@ interface ChatViewProps {
   currentUser: SystemUser;
   users: SystemUser[];
   products?: ProductItem[];
-  templates?: WhatsAppTemplate[];
-  flows?: WhatsAppFlow[];
   initialPhone?: string | null;
   onInitialPhoneHandled?: () => void;
   onOpenNewLeadWithContact: (contact: Contact) => void;
@@ -69,8 +65,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   users,
   products = [],
-  templates = [],
-  flows = [],
   initialPhone,
   onInitialPhoneHandled,
   onOpenNewLeadWithContact,
@@ -90,9 +84,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Business Action Modals
-  const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [catalogModalOpen, setCatalogModalOpen] = useState(false);
-  const [flowModalOpen, setFlowModalOpen] = useState(false);
   const [interactiveModalOpen, setInteractiveModalOpen] = useState(false);
 
   // Interactive message state
@@ -166,26 +158,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleSendTemplate = async (tpl: WhatsAppTemplate) => {
-    if (!currentConv) return;
-    setTemplateModalOpen(false);
-    setErrorMessage(null);
-    try {
-      const activeInstance = currentInstance || instances[0];
-      const newMsg = await api.sendTemplate({
-        instanceId: activeInstance.id,
-        to: currentConv.contactPhone,
-        templateId: tpl.id,
-        parameters: [currentConv.contactName, 'WA Connect Pro', 'R$ 997,00']
-      });
-      setMessages(prev => [...prev, newMsg]);
-      scrollToBottom();
-      onRefresh();
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Erro ao enviar template.');
-    }
-  };
-
   const handleSendProduct = async (prod: ProductItem) => {
     if (!currentConv) return;
     setCatalogModalOpen(false);
@@ -201,24 +173,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
       onRefresh();
     } catch (err: any) {
       setErrorMessage(err.message || 'Erro ao enviar produto.');
-    }
-  };
-
-  const handleSendFlow = async (flow: WhatsAppFlow) => {
-    if (!currentConv) return;
-    setFlowModalOpen(false);
-    try {
-      const activeInstance = currentInstance || instances[0];
-      const newMsg = await api.sendFlow({
-        instanceId: activeInstance.id,
-        to: currentConv.contactPhone,
-        flowId: flow.id
-      });
-      setMessages(prev => [...prev, newMsg]);
-      scrollToBottom();
-      onRefresh();
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Erro ao enviar flow.');
     }
   };
 
@@ -300,7 +254,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return conv.status !== 'closed';
   });
 
-  const isCloudApi = currentInstance?.provider === 'cloud_api';
   const isWindowOpen = currentConv?.isWindowOpen ?? true;
 
   return (
@@ -384,11 +337,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <p className={`text-xs font-semibold truncate ${isSelected ? 'text-white' : 'text-gray-200'}`}>
                           {conv.contactName}
                         </p>
-                        {convInst?.provider === 'cloud_api' && (
-                          <span title="Meta Cloud API Oficial">
-                            <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
-                          </span>
-                        )}
                       </div>
                       <span className="text-[10px] text-gray-400 shrink-0">
                         {conv.lastMessageTimestamp ? new Date(conv.lastMessageTimestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
@@ -400,12 +348,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </p>
 
                     <div className="flex items-center space-x-1.5">
-                      <span className={`text-[9px] px-1.5 py-0.2 rounded font-semibold border ${
-                        convInst?.provider === 'cloud_api'
-                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                          : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20'
-                      }`}>
-                        {convInst?.provider === 'cloud_api' ? 'Cloud API' : 'Baileys'}
+                      <span className="text-[9px] px-1.5 py-0.2 rounded font-semibold border bg-indigo-500/10 text-indigo-400 border-indigo-500/20">
+                        Baileys
                       </span>
                       {conv.tags?.slice(0, 2).map((tag, i) => (
                         <span key={i} className="text-[9px] px-1.5 py-0.2 rounded bg-gray-800 text-gray-300 border border-gray-700">
@@ -432,16 +376,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <div>
                   <div className="flex items-center space-x-2">
                     <h3 className="text-sm font-semibold text-white">{currentConv.contactName}</h3>
-                    {isCloudApi ? (
-                      <span className="text-[10px] text-emerald-400 font-medium px-2 py-0.2 rounded bg-emerald-500/10 border border-emerald-500/20 flex items-center gap-1">
-                        <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                        <span>Meta Cloud API Oficial</span>
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-indigo-400 font-medium px-2 py-0.2 rounded bg-indigo-500/10 border border-indigo-500/20">
-                        Baileys Web
-                      </span>
-                    )}
+                    <span className="text-[10px] text-indigo-400 font-medium px-2 py-0.2 rounded bg-indigo-500/10 border border-indigo-500/20">
+                      Baileys Web
+                    </span>
                   </div>
                   <p className="text-xs text-gray-400">+{currentConv.contactPhone} • Atendente: {currentConv.assignedAgentName || 'Sem atendente'}</p>
                 </div>
@@ -493,7 +430,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </div>
 
             {/* 24-HOUR SERVICE WINDOW ALERT BANNER */}
-            {isCloudApi && (
+            {true && (
               <div className={`px-4 py-2 border-b flex items-center justify-between text-xs ${
                 isWindowOpen
                   ? 'bg-emerald-950/30 border-emerald-800/30 text-emerald-300'
@@ -515,17 +452,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   )}
                 </div>
 
-                {!isWindowOpen && (
-                  <button
-                    onClick={() => setTemplateModalOpen(true)}
-                    className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] shrink-0 shadow"
-                  >
-                    Selecionar Template
-                  </button>
-                )}
               </div>
             )}
-
             {/* Error Message Notification */}
             {errorMessage && (
               <div className="px-4 py-2 bg-rose-950/50 border-b border-rose-800/50 text-rose-200 text-xs flex items-center justify-between">
@@ -550,26 +478,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           : 'bg-[#1E293B] text-gray-100 border border-[#334155] rounded-tl-none'
                       }`}
                     >
-                      {/* 1. Official Template Message */}
-                      {msg.type === 'template' && (
-                        <div className="space-y-2">
-                          <div className="flex items-center space-x-1.5 text-emerald-400 font-bold text-[10px] uppercase">
-                            <FileCheck2 className="w-3.5 h-3.5" />
-                            <span>Template Oficial Meta • {msg.templateData?.templateName}</span>
-                          </div>
-                          <p className="whitespace-pre-wrap leading-relaxed text-gray-100">{msg.content}</p>
-                          <div className="pt-2 border-t border-white/10 space-y-1">
-                            <div className="w-full py-1.5 px-3 rounded-lg bg-black/30 text-indigo-300 font-semibold text-center border border-white/10">
-                              Quero Demonstração
-                            </div>
-                            <div className="w-full py-1.5 px-3 rounded-lg bg-black/30 text-indigo-300 font-semibold text-center border border-white/10">
-                              Ver Catálogo de Produtos
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
                       {/* 2. Product Message from Catalog */}
+
                       {msg.type === 'product' && msg.productData && (
                         <div className="space-y-2">
                           <div className="flex items-center space-x-1.5 text-emerald-400 font-bold text-[10px] uppercase">
@@ -597,27 +507,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </div>
                       )}
 
-                      {/* 3. WhatsApp Flow Form Message */}
-                      {msg.type === 'flow' && (
-                        <div className="space-y-2">
-                          <div className="flex items-center space-x-1.5 text-indigo-400 font-bold text-[10px] uppercase">
-                            <Layers className="w-3.5 h-3.5" />
-                            <span>WhatsApp Flow Interativo</span>
-                          </div>
-                          <p className="font-semibold text-white">{msg.content}</p>
-                          <div className="p-3 bg-black/30 rounded-xl border border-white/10 text-center">
-                            <p className="text-[11px] text-gray-300 mb-2">Formulário nativo disponível para preenchimento no WhatsApp</p>
-                            <button
-                              onClick={() => alert('Simulação do WhatsApp Flow aberto!')}
-                              className="w-full py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow flex items-center justify-center space-x-1"
-                            >
-                              <span>{msg.flowData?.ctaText || 'Abrir Formulário 📋'}</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
                       {/* 4. Interactive Buttons */}
+
                       {msg.type === 'interactive' && msg.interactiveData && (
                         <div className="space-y-2">
                           <div className="flex items-center space-x-1.5 text-indigo-400 font-bold text-[10px] uppercase">
@@ -708,14 +599,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <span className="text-[10px] font-bold text-gray-400 uppercase shrink-0">Ferramentas Business:</span>
 
               <button
-                onClick={() => setTemplateModalOpen(true)}
-                className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-[#1E293B] hover:bg-[#283548] text-indigo-400 hover:text-indigo-300 text-xs font-semibold border border-indigo-500/30 transition whitespace-nowrap"
-              >
-                <FileCheck2 className="w-3.5 h-3.5" />
-                <span>Enviar Template Oficial</span>
-              </button>
-
-              <button
                 onClick={() => setCatalogModalOpen(true)}
                 className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-[#1E293B] hover:bg-[#283548] text-emerald-400 hover:text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition whitespace-nowrap"
               >
@@ -724,19 +607,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </button>
 
               <button
-                onClick={() => setFlowModalOpen(true)}
-                className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-[#1E293B] hover:bg-[#283548] text-purple-400 hover:text-purple-300 text-xs font-semibold border border-purple-500/30 transition whitespace-nowrap"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>Enviar WhatsApp Flow</span>
-              </button>
-
-              <button
                 onClick={() => setInteractiveModalOpen(true)}
                 className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-[#1E293B] hover:bg-[#283548] text-amber-400 hover:text-amber-300 text-xs font-semibold border border-amber-500/30 transition whitespace-nowrap"
               >
                 <MousePointerClick className="w-3.5 h-3.5" />
-                <span>Botões Interativos</span>
+                <span>Enviar Botões Interativos</span>
               </button>
             </div>
 
@@ -745,7 +620,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <div className="flex items-center space-x-2">
                 <textarea
                   value={inputText}
-                  disabled={isCloudApi && !isWindowOpen}
+                  disabled={!isWindowOpen}
                   onChange={e => setInputText(e.target.value)}
                   onKeyDown={e => {
                     if (e.key === 'Enter' && !e.shiftKey) {
@@ -755,8 +630,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   }}
                   rows={1}
                   placeholder={
-                    isCloudApi && !isWindowOpen
-                      ? 'Janela de 24h fechada. Utilize um Template Oficial para enviar mensagem.'
+                    !isWindowOpen
+                      ? 'Janela de 24h fechada. Receba mensagens, mas o envio livre está bloqueado.'
                       : 'Digite uma mensagem (Pressione Enter para enviar)...'
                   }
                   className="flex-1 bg-[#1E293B] border border-[#334155] rounded-xl px-4 py-2.5 text-xs text-white placeholder-gray-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 resize-none max-h-28 disabled:opacity-50"
@@ -765,7 +640,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 {inputText.trim() ? (
                   <button
                     onClick={() => handleSendMessage()}
-                    disabled={isSending || (isCloudApi && !isWindowOpen)}
+                    disabled={isSending || !isWindowOpen}
                     className="p-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition disabled:opacity-50"
                   >
                     <Send className="w-4 h-4" />
@@ -773,7 +648,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 ) : (
                   <button
                     onClick={() => handleSendMessage('🎤 [Áudio gravado: 0:14]')}
-                    disabled={isCloudApi && !isWindowOpen}
+                    disabled={!isWindowOpen}
                     className="p-2.5 rounded-xl bg-[#1E293B] hover:bg-[#283548] text-gray-300 hover:text-emerald-400 border border-[#334155] transition disabled:opacity-50"
                     title="Gravar áudio"
                   >
@@ -889,48 +764,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
-      {/* MODAL 1: ENVIAR TEMPLATE OFICIAL */}
-      {templateModalOpen && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-[#111827] border border-[#1E293B] rounded-2xl w-full max-w-lg p-5 shadow-2xl space-y-4 text-xs">
-            <div className="flex items-center justify-between pb-3 border-b border-[#1E293B]">
-              <div className="flex items-center space-x-2 text-indigo-400">
-                <FileCheck2 className="w-5 h-5" />
-                <h3 className="text-sm font-bold text-white">Disparar Template Oficial Meta Cloud API</h3>
-              </div>
-              <button onClick={() => setTemplateModalOpen(false)} className="text-gray-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-gray-400">
-              Selecione um dos modelos pré-aprovados pela Meta para enviar a este contato:
-            </p>
-
-            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
-              {templates.filter(t => t.status === 'APPROVED').map(tpl => (
-                <div
-                  key={tpl.id}
-                  onClick={() => handleSendTemplate(tpl)}
-                  className="p-3 rounded-xl bg-[#0F172A] border border-[#1E293B] hover:border-indigo-500 cursor-pointer transition space-y-1.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold font-mono text-white text-xs">{tpl.name}</span>
-                    <span className="text-[9px] uppercase font-bold px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300">
-                      {tpl.category}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-gray-300 line-clamp-2">
-                    {tpl.components.find(c => c.type === 'BODY')?.text}
-                  </p>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* MODAL 2: ENVIAR PRODUTO DO CATÁLOGO */}
+
       {catalogModalOpen && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-[#111827] border border-[#1E293B] rounded-2xl w-full max-w-lg p-5 shadow-2xl space-y-4 text-xs">
@@ -971,38 +806,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
-      {/* MODAL 3: ENVIAR WHATSAPP FLOW */}
-      {flowModalOpen && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-[#111827] border border-[#1E293B] rounded-2xl w-full max-w-md p-5 shadow-2xl space-y-4 text-xs">
-            <div className="flex items-center justify-between pb-3 border-b border-[#1E293B]">
-              <div className="flex items-center space-x-2 text-purple-400">
-                <Layers className="w-5 h-5" />
-                <h3 className="text-sm font-bold text-white">Enviar Formulário WhatsApp Flow</h3>
-              </div>
-              <button onClick={() => setFlowModalOpen(false)} className="text-gray-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-2 max-h-64 overflow-y-auto">
-              {flows.map(fl => (
-                <div
-                  key={fl.id}
-                  onClick={() => handleSendFlow(fl)}
-                  className="p-3 rounded-xl bg-[#0F172A] border border-[#1E293B] hover:border-purple-500 cursor-pointer transition space-y-1"
-                >
-                  <h4 className="font-bold text-white text-xs">{fl.name}</h4>
-                  <p className="text-[11px] text-gray-400">{fl.title}</p>
-                  <span className="text-[10px] text-purple-400 font-semibold">{fl.fields.length} campos • {fl.ctaText}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* MODAL 4: BOTÕES INTERATIVOS */}
+
       {interactiveModalOpen && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-[#111827] border border-[#1E293B] rounded-2xl w-full max-w-md p-5 shadow-2xl space-y-4 text-xs">

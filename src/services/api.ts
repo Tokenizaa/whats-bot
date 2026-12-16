@@ -14,10 +14,7 @@ import {
   ApiKey,
   SystemUser,
   ProductItem,
-  WhatsAppTemplate,
-  WhatsAppFlow,
   Campaign,
-  WabaPhoneNumber,
   SqliteEnvironmentInfo,
   AuthResponse,
   LoginRequest,
@@ -76,6 +73,13 @@ export const api = {
     });
   },
 
+  async setupFirstAdmin(data: { name: string; email: string; password: string }): Promise<{ message: string; user: AuthResponse['user'] }> {
+    return apiFetch('/api/auth/setup-first-admin', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  },
+
   async refresh(refreshToken: string): Promise<AuthResponse> {
     return apiFetch('/api/auth/refresh', {
       method: 'POST',
@@ -118,34 +122,22 @@ export const api = {
     });
   },
 
-  // --- Instances ---
+  async cleanSessions(): Promise<{ cleaned: number }> {
+    return apiFetch('/api/auth/clean-sessions', {
+      method: 'POST'
+    });
+  },
+
+  // --- Instances (Baileys apenas) ---
   async getInstances(): Promise<WhatsAppInstance[]> {
     return apiFetch('/api/instances');
   },
 
   async createInstance(params: {
     name: string;
-    provider?: 'baileys' | 'cloud_api';
-    id?: string;
-    wabaId?: string;
-    phoneNumberId?: string;
     phone?: string;
   }): Promise<WhatsAppInstance> {
     return apiFetch('/api/instances', {
-      method: 'POST',
-      body: JSON.stringify(params)
-    });
-  },
-
-  async setupMetaWaba(params: {
-    name: string;
-    wabaId: string;
-    phoneNumberId: string;
-    businessAccountId?: string;
-    accessToken?: string;
-    phone?: string;
-  }): Promise<WhatsAppInstance> {
-    return apiFetch('/api/instances/meta-setup', {
       method: 'POST',
       body: JSON.stringify(params)
     });
@@ -155,10 +147,9 @@ export const api = {
     return apiFetch(`/api/instances/${id}/connect`, { method: 'POST' });
   },
 
-  async confirmPairing(id: string, phone?: string): Promise<WhatsAppInstance> {
+  async confirmPairing(id: string): Promise<WhatsAppInstance> {
     return apiFetch(`/api/instances/${id}/confirm-pairing`, {
-      method: 'POST',
-      body: JSON.stringify({ phone })
+      method: 'POST'
     });
   },
 
@@ -174,77 +165,7 @@ export const api = {
     return apiFetch(`/api/instances/${id}`, { method: 'DELETE' });
   },
 
-  // --- WABA Phone Numbers & Baileys Profile Management ---
-  async getWabaPhones(wabaId?: string): Promise<WabaPhoneNumber[]> {
-    const url = wabaId ? `/api/waba/phones?wabaId=${encodeURIComponent(wabaId)}` : '/api/waba/phones';
-    return apiFetch(url);
-  },
-
-  async createWabaPhone(data: Partial<WabaPhoneNumber>): Promise<WabaPhoneNumber> {
-    return apiFetch('/api/waba/phones', {
-      method: 'POST',
-      body: JSON.stringify(data)
-    });
-  },
-
-  async updateWabaPhone(id: string, data: Partial<WabaPhoneNumber>): Promise<WabaPhoneNumber> {
-    return apiFetch(`/api/waba/phones/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(data)
-    });
-  },
-
-  async deleteWabaPhone(id: string): Promise<void> {
-    return apiFetch(`/api/waba/phones/${id}`, { method: 'DELETE' });
-  },
-
-  async updateBaileysProfile(params: {
-    baileysInstanceId: string;
-    wabaPhoneId?: string;
-    profileName: string;
-    profileDescription: string;
-    profilePicUrl?: string;
-  }): Promise<{
-    instance: WhatsAppInstance;
-    wabaPhone?: WabaPhoneNumber;
-    executedCommands: string[];
-    syncedAt: string;
-  }> {
-    return apiFetch('/api/baileys/profile', {
-      method: 'POST',
-      body: JSON.stringify(params)
-    });
-  },
-
-  async syncWabaProfile(
-    wabaPhoneId: string,
-    params: {
-      profileName: string;
-      profileDescription: string;
-      profilePicUrl?: string;
-      syncMode?: 'cloud_api' | 'baileys' | 'both';
-      baileysInstanceId?: string;
-    }
-  ): Promise<{
-    wabaPhone: WabaPhoneNumber;
-    executedCommands: string[];
-    syncedAt: string;
-  }> {
-    return apiFetch(`/api/waba/phones/${wabaPhoneId}/profile`, {
-      method: 'PUT',
-      body: JSON.stringify(params)
-    });
-  },
-
-  // --- Conversations & Messages ---
-  async getConversations(): Promise<Conversation[]> {
-    return apiFetch('/api/conversations');
-  },
-
-  async getMessages(conversationId: string): Promise<ChatMessage[]> {
-    return apiFetch(`/api/messages/${conversationId}`);
-  },
-
+  // --- Messages (Baileys) ---
   async sendMessage(params: {
     instanceId: string;
     to: string;
@@ -254,18 +175,6 @@ export const api = {
     fileName?: string;
   }): Promise<ChatMessage> {
     return apiFetch('/api/messages/send', {
-      method: 'POST',
-      body: JSON.stringify(params)
-    });
-  },
-
-  async sendTemplate(params: {
-    instanceId: string;
-    to: string;
-    templateId: string;
-    parameters?: string[];
-  }): Promise<ChatMessage> {
-    return apiFetch('/api/messages/send-template', {
       method: 'POST',
       body: JSON.stringify(params)
     });
@@ -293,28 +202,22 @@ export const api = {
     });
   },
 
-  async sendFlow(params: {
-    instanceId: string;
-    to: string;
-    flowId: string;
-  }): Promise<ChatMessage> {
-    return apiFetch('/api/messages/send-flow', {
-      method: 'POST',
-      body: JSON.stringify(params)
-    });
-  },
-
   async simulateIncoming(params: {
     instanceId: string;
     from: string;
     name: string;
     content: string;
-    flowPayload?: Record<string, any>;
+    type?: string;
+    mediaUrl?: string;
   }): Promise<ChatMessage> {
     return apiFetch('/api/messages/simulate-incoming', {
       method: 'POST',
       body: JSON.stringify(params)
     });
+  },
+
+  async getMessages(conversationId: string): Promise<ChatMessage[]> {
+    return apiFetch(`/api/messages/${conversationId}`);
   },
 
   async markConversationRead(id: string): Promise<void> {
@@ -337,6 +240,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ status: 'closed' })
     });
+  },
+
+  // --- Conversations ---
+  async getConversations(): Promise<Conversation[]> {
+    return apiFetch('/api/conversations');
   },
 
   // --- Catalog ---
@@ -362,39 +270,7 @@ export const api = {
     return apiFetch(`/api/catalog/${id}`, { method: 'DELETE' });
   },
 
-  // --- Templates ---
-  async getTemplates(): Promise<WhatsAppTemplate[]> {
-    return apiFetch('/api/templates');
-  },
-
-  async createTemplate(data: Partial<WhatsAppTemplate>): Promise<WhatsAppTemplate> {
-    return apiFetch('/api/templates', {
-      method: 'POST',
-      body: JSON.stringify(data)
-    });
-  },
-
-  async deleteTemplate(id: string): Promise<void> {
-    return apiFetch(`/api/templates/${id}`, { method: 'DELETE' });
-  },
-
-  // --- WhatsApp Flows ---
-  async getFlows(): Promise<WhatsAppFlow[]> {
-    return apiFetch('/api/flows');
-  },
-
-  async createFlow(data: Partial<WhatsAppFlow>): Promise<WhatsAppFlow> {
-    return apiFetch('/api/flows', {
-      method: 'POST',
-      body: JSON.stringify(data)
-    });
-  },
-
-  async deleteFlow(id: string): Promise<void> {
-    return apiFetch(`/api/flows/${id}`, { method: 'DELETE' });
-  },
-
-  // --- Campaigns ---
+  // --- Campaigns (Baileys) ---
   async getCampaigns(): Promise<Campaign[]> {
     return apiFetch('/api/campaigns');
   },
