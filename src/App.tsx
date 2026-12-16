@@ -31,7 +31,7 @@ import {
   Campaign,
   AuthResponse
 } from './types';
-import { X, Smartphone, DollarSign, ShieldCheck, Lock, AlertCircle, Plus, UserCog } from 'lucide-react';
+import { X, Smartphone, DollarSign, ShieldCheck, Lock, AlertCircle, Plus, UserCog, AlertTriangle, RefreshCw } from 'lucide-react';
 
 const AUTH_STORAGE_KEY = 'waconnect_auth';
 
@@ -73,6 +73,8 @@ export default function App() {
   // Global Modals
   const [newInstanceModal, setNewInstanceModal] = useState(false);
   const [newInstanceName, setNewInstanceName] = useState('');
+  const [isCreatingInstance, setIsCreatingInstance] = useState(false);
+  const [createInstanceError, setCreateInstanceError] = useState('');
 
   const [newLeadModal, setNewLeadModal] = useState(false);
   const [newLeadTitle, setNewLeadTitle] = useState('');
@@ -335,14 +337,38 @@ export default function App() {
 
   const handleCreateInstance = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newInstanceName) return;
+    setCreateInstanceError('');
 
-    await api.createInstance({ name: newInstanceName });
+    if (!newInstanceName || newInstanceName.trim().length < 2) {
+      setCreateInstanceError('Informe um nome válido para a instância (mínimo 2 caracteres).');
+      return;
+    }
 
-    setNewInstanceModal(false);
-    setNewInstanceName('');
-    setActiveTab('instances');
-    refreshAll();
+    const trimmedName = newInstanceName.trim();
+
+    // Evita criação duplicada por cliques repetidos
+    if (isCreatingInstance) return;
+    setIsCreatingInstance(true);
+
+    try {
+      // Verifica se já existe uma instância com esse nome
+      const existing = instances.find(i => i.name.toLowerCase() === trimmedName.toLowerCase());
+      if (existing) {
+        setCreateInstanceError(`Já existe uma instância chamada "${existing.name}".`);
+        return;
+      }
+
+      await api.createInstance({ name: trimmedName });
+
+      setNewInstanceModal(false);
+      setNewInstanceName('');
+      setActiveTab('instances');
+      await refreshAll();
+    } catch (err: any) {
+      setCreateInstanceError(err.message || 'Falha ao criar instância. Tente novamente.');
+    } finally {
+      setIsCreatingInstance(false);
+    }
   };
 
   const handleCreateLead = async (e: React.FormEvent) => {
@@ -722,37 +748,78 @@ export default function App() {
 
       {/* Global Modals */}
       {newInstanceModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
-            <h2 className="text-xl font-bold text-gray-900 mb-4">Nova Conexão WhatsApp (Baileys)</h2>
-            <p className="text-xs text-gray-500 mb-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="bg-[#111827] border border-[#1E293B] rounded-2xl shadow-xl w-full max-w-md p-6">
+            <div className="flex items-center justify-between pb-3 border-b border-[#1E293B]">
+              <div className="flex items-center space-x-2 text-indigo-400">
+                <Smartphone className="w-5 h-5" />
+                <h2 className="text-xl font-bold text-white mb-0">Nova Conexão WhatsApp (Baileys)</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewInstanceModal(false);
+                  setCreateInstanceError('');
+                  setNewInstanceName('');
+                }}
+                className="text-gray-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-gray-400 mb-5">
               Crie uma instância Baileys. Após salvar, gere o QR Code e escaneie com o WhatsApp do celular.
             </p>
+
+            {createInstanceError && (
+              <div className="mb-4 p-3 rounded-lg bg-rose-950/50 border border-rose-800/50 text-rose-200 text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+                <span>{createInstanceError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleCreateInstance} className="space-y-4">
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Nome da Instância</label>
+                <label className="block text-sm font-medium text-gray-300 mb-1">Nome da Instância</label>
                 <input
                   type="text"
                   value={newInstanceName}
                   onChange={(e) => setNewInstanceName(e.target.value)}
                   required
-                  className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                  className="w-full px-4 py-2 border border-[#334155] rounded-lg bg-[#0F172A] text-gray-100 placeholder-gray-500 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
                   placeholder="Ex: Vendas Matriz"
                 />
               </div>
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setNewInstanceModal(false)}
-                  className="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition-colors"
+                  disabled={isCreatingInstance}
+                  onClick={() => {
+                    setNewInstanceModal(false);
+                    setCreateInstanceError('');
+                    setNewInstanceName('');
+                  }}
+                  className={`flex-1 px-4 py-2 rounded-lg transition-colors ${isCreatingInstance ? 'opacity-50 cursor-not-allowed' : 'border border-[#334155] text-gray-300 hover:text-white hover:bg-[#1E293B]'}`}
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+                  disabled={isCreatingInstance}
+                  className={`flex-1 px-4 py-2 rounded-lg transition-colors ${isCreatingInstance ? 'bg-indigo-600/50 text-white cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500'}`}
                 >
-                  Criar Instância
+                  {isCreatingInstance ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Criando...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-4 h-4" />
+                      <span>Criar Instância</span>
+                    </>
+                  )}
                 </button>
               </div>
             </form>

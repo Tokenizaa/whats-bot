@@ -388,6 +388,69 @@ export function applySqliteSchema(sqliteDb: DatabaseSync, env: PlatformDetection
   upsertMeta.run('os_label', env.osLabel, env.osType, now);
   upsertMeta.run('schema_version', '3.2.0', env.osType, now);
   upsertMeta.run('auto_installed_at', now, env.osType, now);
+
+  // Migração suave: adiciona colunas ausentes em tabelas existentes (sem apagar dados)
+  migrateTableColumns(sqliteDb);
+}
+
+/**
+ * Verifica cada tabela conhecida e adiciona colunas que faltem via ALTER TABLE.
+ * Permite atualizar o schema de um banco pré-existente sem recriá-lo.
+ */
+function migrateTableColumns(sqliteDb: DatabaseSync): void {
+  const expectedColumns: Record<string, string[]> = {
+    instances: [
+      'qr_code TEXT',
+      'pairing_code TEXT',
+      'last_connected_at TEXT',
+      'failure_reason TEXT',
+      'battery_level INTEGER',
+      'uptime_seconds INTEGER DEFAULT 0',
+      'messages_sent INTEGER DEFAULT 0',
+      'messages_received INTEGER DEFAULT 0'
+    ],
+    waba_phone_numbers: [],
+    contacts: [],
+    conversations: [],
+    messages: [],
+    pipelines: [],
+    leads: [],
+    automations: [],
+    chatbot_config: [],
+    webhooks: [],
+    webhook_logs: [],
+    users: [],
+    auth_users: [],
+    auth_sessions: [],
+    api_keys: [],
+    system_logs: [],
+    products: [],
+    templates: [],
+    flows: [],
+    campaigns: []
+  };
+
+  for (const [table, columns] of Object.entries(expectedColumns)) {
+    let existing: string[] = [];
+    try {
+      const rows = sqliteDb.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      existing = rows.map(r => r.name);
+    } catch {
+      continue;
+    }
+
+    for (const colDef of columns) {
+      const colName = colDef.split(' ')[0];
+      if (!existing.includes(colName)) {
+        try {
+          sqliteDb.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+          console.log(`[SQLite Migracao] Adicionada coluna "${colName}" à tabela "${table}"`);
+        } catch {
+          // Ignora se já existir (condição de corrida) ou outro erro de ALTER
+        }
+      }
+    }
+  }
 }
 
 export function resolvePersistentStorageDir(preferredDir: string, env: PlatformDetectionResult): string {

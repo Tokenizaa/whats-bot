@@ -886,10 +886,21 @@ class DatabaseService {
     id?: string;
     phone?: string;
   }): WhatsAppInstance {
+    const trimmedName = params.name.trim();
+    if (!trimmedName || trimmedName.length < 2) {
+      throw new Error('Nome da instância deve ter pelo menos 2 caracteres.');
+    }
+
+    // Evita nome duplicado
+    const existing = this.data.instances.find(i => i.name.toLowerCase() === trimmedName.toLowerCase());
+    if (existing) {
+      throw new Error(`Já existe uma instância chamada "${existing.name}".`);
+    }
+
     const id = params.id || `inst-baileys-${Date.now().toString(36)}`;
     const instance: WhatsAppInstance = {
       id,
-      name: params.name,
+      name: trimmedName,
       provider: 'baileys',
       phone: params.phone,
       status: 'disconnected',
@@ -901,7 +912,7 @@ class DatabaseService {
     };
     this.data.instances.push(instance);
     this.saveData();
-    this.addLog('info', 'baileys', `Nova instância criada: ${params.name} (${id})`);
+    this.addLog('info', 'baileys', `Nova instância criada: ${trimmedName} (${id})`);
     return instance;
   }
 

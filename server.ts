@@ -339,12 +339,24 @@ app.get('/api/instances', (req, res) => {
 });
 
 app.post('/api/instances', requirePermission('instances', 'write'), (req, res) => {
-  const { name, phone } = req.body;
-  if (!name) {
-    return res.status(400).json({ error: 'Nome da instância é obrigatório' });
+  try {
+    const { name, phone } = req.body;
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'Nome da instância é obrigatório' });
+    }
+    const inst = db.createInstance({ name, provider: 'baileys', phone });
+    res.status(201).json(inst);
+  } catch (err: any) {
+    const message = err.message || 'Falha ao criar instância';
+    if (message.includes('Já existe uma instância') || message.includes('already exists')) {
+      return res.status(409).json({ error: message });
+    }
+    if (message.includes('pelo menos 2 caracteres')) {
+      return res.status(400).json({ error: message });
+    }
+    db.addLog('error', 'baileys', `Falha ao criar instância: ${message}`);
+    return res.status(500).json({ error: message });
   }
-  const inst = db.createInstance({ name, provider: 'baileys', phone });
-  res.status(201).json(inst);
 });
 
 app.get('/api/instances/:id', (req, res) => {
