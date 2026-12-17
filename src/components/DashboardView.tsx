@@ -259,7 +259,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <div className="w-full max-w-[44px] h-full flex items-end justify-center gap-1 pt-2">
                           {(series === 'both' || series === 'sent') && (
                             <div
-                              style={{ height: `${Math.max(sentPct, 2)}%` }}
+                              style={{ height: day.sent === 0 ? '0%' : `${Math.max(sentPct, 2)}%` }}
                               className={`flex-1 rounded-t-sm transition-opacity duration-150 bg-zinc-300 ${
                                 hoveredDay !== null && !isHovered ? 'opacity-40' : 'opacity-100'
                               }`}
@@ -267,7 +267,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           )}
                           {(series === 'both' || series === 'received') && (
                             <div
-                              style={{ height: `${Math.max(recPct, 2)}%` }}
+                              style={{ height: day.received === 0 ? '0%' : `${Math.max(recPct, 2)}%` }}
                               className={`flex-1 rounded-t-sm transition-opacity duration-150 bg-emerald-500 ${
                                 hoveredDay !== null && !isHovered ? 'opacity-40' : 'opacity-100'
                               }`}
