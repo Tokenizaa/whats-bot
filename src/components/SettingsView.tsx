@@ -62,7 +62,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleDeleteKey = async (id: string) => {
-    if (confirm('Tem certeza que deseja revogar esta chave de API? Aplicações que utilizam esta chave perderão acesso imediato.')) {
+    if (confirm('Remover o registro desta chave de API? A autenticação por API key ainda não está habilitada.')) {
       await api.deleteApiKey(id);
       const updated = await api.getApiKeys();
       setApiKeys(updated);
@@ -190,12 +190,14 @@ export const SettingsView: React.FC = () => {
               <div>
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
                   <Key className="w-4 h-4 text-amber-400" />
-                  <span>Chaves de API para Integração</span>
+                  <span>Chaves de API (autenticação em implementação)</span>
                 </h2>
-                <p className="text-xs text-gray-400">Utilizadas para autenticar chamadas REST e o SDK @waconnect/sdk.</p>
+                <p className="text-xs text-gray-400">A geração de chaves está registrada, mas o middleware autentica apenas sessões JWT. Use um JWT obtido em /api/auth/login para integrações.</p>
               </div>
 
               <button
+                disabled
+                title="Autenticação por API key ainda não implementada"
                 onClick={() => {
                   setGeneratedKey(null);
                   setNewKeyName('');
@@ -204,7 +206,7 @@ export const SettingsView: React.FC = () => {
                 className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-[#1E293B] hover:bg-[#283548] text-white text-xs font-semibold border border-[#334155] transition"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Criar Chave</span>
+                <span>Indisponível</span>
               </button>
             </div>
 
