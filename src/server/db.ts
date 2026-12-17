@@ -594,14 +594,27 @@ class DatabaseService {
 
   private loadData(): DatabaseSchema {
     try {
-      const existingInstances = this.readJsonRows<WhatsAppInstance>('instances');
-      if (existingInstances.length > 0) {
+      // A database can legitimately contain CRM/auth data before its first
+      // WhatsApp instance exists. Never use the instances table as the
+      // database-initialization sentinel.
+      const persistedTables = [
+        'instances', 'contacts', 'conversations', 'messages', 'pipelines',
+        'leads', 'automations', 'chatbot_config', 'webhooks', 'webhook_logs',
+        'users', 'auth_users', 'auth_sessions', 'api_keys', 'system_logs',
+        'products', 'campaigns'
+      ];
+      const hasPersistedData = persistedTables.some((table) => {
+        const row = this.sqliteDb.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number };
+        return row.count > 0;
+      });
+
+      if (hasPersistedData) {
         const chatbotRows = this.sqliteDb
           .prepare(`SELECT data_json FROM chatbot_config WHERE id = 'default'`)
           .get() as { data_json: string } | undefined;
 
         const loaded: DatabaseSchema = {
-          instances: existingInstances,
+          instances: this.readJsonRows<WhatsAppInstance>('instances'),
           contacts: this.readJsonRows<Contact>('contacts'),
           conversations: this.readJsonRows<Conversation>('conversations'),
           messages: this.readJsonRows<ChatMessage>('messages'),
@@ -622,7 +635,10 @@ class DatabaseService {
         return loaded;
       }
     } catch (err) {
-      console.error('[SQLite] Failed reading tables, falling back to seeds:', err);
+      // A read/parse/schema error is not an empty database. Stop startup rather
+      // than overwrite recoverable production data with demo seed rows.
+      console.error('[SQLite] Failed reading persisted database; refusing seed fallback:', err);
+      throw new Error('SQLite persisted data could not be read safely. Startup aborted to prevent data loss.');
     }
 
     const initialData: DatabaseSchema = {
@@ -868,6 +884,7 @@ class DatabaseService {
     } catch (err) {
       try { this.sqliteDb.exec('ROLLBACK'); } catch { /* ignore */ }
       console.error('[SQLite] Error persisting state:', err);
+      throw err;
     }
   }
 
