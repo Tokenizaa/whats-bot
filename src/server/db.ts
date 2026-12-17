@@ -977,9 +977,10 @@ class DatabaseService {
       notes: data.notes || '',
       source: data.source || 'Manual',
       assignedAgentId: data.assignedAgentId || 'user-2',
-      optInStatus: data.optInStatus || 'OPT_IN',
-      optInDate: new Date().toISOString(),
-      optInSource: data.optInSource || 'Manual CRM',
+      // Creating/importing a contact is not proof of marketing consent.
+      optInStatus: data.optInStatus || 'PENDING',
+      optInDate: data.optInStatus === 'OPT_IN' ? (data.optInDate || new Date().toISOString()) : undefined,
+      optInSource: data.optInStatus === 'OPT_IN' ? (data.optInSource || 'Explicit consent') : undefined,
       createdAt: new Date().toISOString(),
       lastInteractionAt: new Date().toISOString()
     };
