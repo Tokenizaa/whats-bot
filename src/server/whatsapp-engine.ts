@@ -562,7 +562,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       socket.ev.on('messages.update', async (updates: Array<{ key: proto.IMessageKey; update: Partial<proto.IWebMessageInfo> }>) => {
         if (this.baileysSessions.get(instanceId) !== session) return;
         for (const { key, update } of updates) {
-          if (!key.id || (update.status === undefined && !update.messageStubType && !update.error)) continue;
+          if (!key.id || (update.status === undefined && !update.messageStubType)) continue;
 
           // Baileys WebMessageInfo.Status: ERROR=0, PENDING=1,
           // SERVER_ACK=2, DELIVERY_ACK=3, READ=4, PLAYED=5.
@@ -583,9 +583,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             READ: 'read',
             PLAYED: 'read'
           };
-          const status = update.error
-            ? 'failed'
-            : statusByCode[numericStatus] || statusByName[String(update.status).toUpperCase()];
+          const status = statusByCode[numericStatus] || statusByName[String(update.status).toUpperCase()];
           if (!status) continue;
           const saved = db.updateMessageStatusByProviderId(instanceId, key.id, status);
           if (saved) {
@@ -976,7 +974,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       mediaUrl,
       fileName,
       status: 'sent',
-      providerMessageId: sentMessage.key.id,
+      providerMessageId: sentMessage.key.id!,
       providerJid: sentMessage.key.remoteJid || recipient.jid
     });
 
@@ -1130,7 +1128,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type: 'product',
       content: `Produto: ${product.title} (R$ ${product.price.toFixed(2)})`,
       status: 'sent',
-      providerMessageId: sentMessage.key.id,
+      providerMessageId: sentMessage.key.id!,
       providerJid: sentMessage.key.remoteJid || recipient.jid,
       productData: {
         productId: product.id,
@@ -1221,7 +1219,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type: 'interactive',
       content: messageContent,
       status: 'sent',
-      providerMessageId: sentMessage.key.id,
+      providerMessageId: sentMessage.key.id!,
       providerJid: sentMessage.key.remoteJid || recipient.jid,
       interactiveData
     });
