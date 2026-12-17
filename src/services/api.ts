@@ -160,7 +160,7 @@ export const api = {
     });
   },
 
-  async connectInstance(id: string): Promise<{ qrCode?: string; pairingCode?: string }> {
+  async connectInstance(id: string): Promise<{ instanceId: string; status: 'connecting' }> {
     return apiFetch(`/api/instances/${id}/connect`, { method: 'POST' });
   },
 
