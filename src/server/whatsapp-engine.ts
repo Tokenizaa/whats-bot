@@ -185,6 +185,22 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
   }
 
+  private toJid(address: string): string {
+    const value = address.trim();
+    if (value.includes('@')) return jidNormalizedUser(value);
+    if (value.startsWith('LID:')) return `${value.slice(4)}@lid`;
+    const digits = value.replace(/\D/g, '');
+    if (!digits) throw new Error('Destino WhatsApp inválido');
+    return `${digits}@s.whatsapp.net`;
+  }
+
+  private normalizeContactAddress(address: string): { phone: string; jid: string } {
+    const jid = this.toJid(address);
+    if (jid.endsWith('@lid')) return { phone: `LID:${jid.split('@')[0]}`, jid };
+    if (jid.endsWith('@s.whatsapp.net')) return { phone: jid.split('@')[0], jid };
+    return { phone: jid, jid };
+  }
+
   getStatus(instanceId: string): InstanceStatus {
     const inst = db.getInstance(instanceId);
     return inst ? inst.status : 'disconnected';
@@ -636,23 +652,46 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const instance = db.getInstance(instanceId);
       if (!instance) return;
 
-      const fromJid = msg.key.remoteJid!;
-      const fromPhone = jidNormalizedUser(fromJid).split('@')[0];
-      const cleanPhone = fromPhone.replace(/\D/g, '');
+      const fromJid = jidNormalizedUser(msg.key.remoteJid!);
+      // Group chats need their own group-conversation model; do not misclassify
+      // the group JID as a person's phone number.
+      if (fromJid.endsWith('@g.us')) {
+        db.addLog('warn', 'baileys', `Mensagem de grupo ignorada até existir suporte a conversas de grupo: ${fromJid}`);
+        return;
+      }
+      const messageKey = msg.key as import('@whiskeysockets/baileys').WAMessageKey;
+      const alternateJid = messageKey.remoteJidAlt
+        ? jidNormalizedUser(messageKey.remoteJidAlt)
+        : undefined;
+      const phoneJid = fromJid.endsWith('@s.whatsapp.net')
+        ? fromJid
+        : alternateJid?.endsWith('@s.whatsapp.net')
+          ? alternateJid
+          : undefined;
+      const cleanPhone = phoneJid
+        ? phoneJid.split('@')[0]
+        : `LID:${fromJid.split('@')[0]}`;
 
-      // Get or create contact
-      let contact = db.getContacts().find(c => c.phone === cleanPhone);
+      // Preserve the actual JID for replies. PN and LID are distinct identities;
+      // remoteJidAlt is only used as a phone display/lookup hint when supplied.
+      let contact = db.getContacts().find(c =>
+        c.whatsappJid === fromJid ||
+        (alternateJid && c.whatsappJid === alternateJid) ||
+        c.phone === cleanPhone
+      );
       const isNewContact = !contact;
 
       if (!contact) {
-        // Try to get push name from message
-        const pushName = msg.pushName || `Contato ${cleanPhone.slice(-4)}`;
+        const pushName = msg.pushName || (cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Contato ${cleanPhone.slice(-4)}`);
         contact = db.createContact({
           name: pushName,
           phone: cleanPhone,
+          whatsappJid: fromJid,
           source: 'WhatsApp Inbound'
         });
         await this.dispatchWebhooks('contact.created', { contact });
+      } else if (!contact.whatsappJid) {
+        contact = db.updateContact(contact.id, { whatsappJid: fromJid }) || contact;
       }
 
       // Get or create conversation
@@ -876,15 +915,19 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     mediaUrl?: string,
     fileName?: string
   ): Promise<ChatMessage> {
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    let contact = db.getContacts().find(c => c.phone === cleanPhone);
+    const recipient = this.normalizeContactAddress(toPhone);
+    const cleanPhone = recipient.phone;
+    let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
 
     if (!contact) {
       contact = db.createContact({
-        name: `Lead ${cleanPhone.slice(-4)}`,
+        name: cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Lead ${cleanPhone.slice(-4)}`,
         phone: cleanPhone,
+        whatsappJid: recipient.jid,
         source: 'WhatsApp Outbound'
       });
+    } else if (!contact.whatsappJid) {
+      contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
     }
 
     const instance = db.getInstance(instanceId);
@@ -895,7 +938,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     // Envio via Baileys (único provedor)
     if (instance?.provider === 'baileys') {
-      await this.sendBaileysMessage(instanceId, cleanPhone, content, type, mediaUrl, fileName);
+      await this.sendBaileysMessage(instanceId, recipient.jid, content, type, mediaUrl, fileName);
     }
 
     const message = db.addMessage({
@@ -939,7 +982,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       throw new Error('Instância Baileys não conectada');
     }
 
-    const jid = `${toPhone}@s.whatsapp.net`;
+    const jid = this.toJid(toPhone);
     const messageId = generateMessageID();
 
     try {
