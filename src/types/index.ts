@@ -377,7 +377,7 @@ export interface AnalyticsSummary {
   conversionRate: number;
   dailyMessages: { date: string; sent: number; received: number }[];
   leadsByStage: { stageId: string; stageName: string; count: number; value: number }[];
-  agentPerformance: { agentName: string; openChats: number; resolvedChats: number; avgResponseMin: number }[];
+  agentPerformance: { agentName: string; openChats: number; resolvedChats: number; avgResponseMin: number | null }[];
 }
 
 // ==========================================
