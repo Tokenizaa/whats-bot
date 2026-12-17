@@ -1586,40 +1586,85 @@ class DatabaseService {
 
   // --- Analytics ---
   getAnalyticsSummary(): AnalyticsSummary {
-    const totalSent = this.data.instances.reduce((acc, i) => acc + (i.messagesSent || 0), 0);
-    const totalReceived = this.data.instances.reduce((acc, i) => acc + (i.messagesReceived || 0), 0);
+    const now = new Date();
+    const dateKey = (date: Date) =>
+      `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    const todayKey = dateKey(now);
+
+    const validMessages = this.data.messages.filter(message => {
+      const timestamp = new Date(message.timestamp);
+      return !Number.isNaN(timestamp.getTime());
+    });
+    const totalSent = validMessages.filter(message => message.fromMe && message.status !== 'failed').length;
+    const totalReceived = validMessages.filter(message => !message.fromMe).length;
+    const todaySent = validMessages.filter(message =>
+      message.fromMe && message.status !== 'failed' && dateKey(new Date(message.timestamp)) === todayKey
+    ).length;
+    const todayReceived = validMessages.filter(message =>
+      !message.fromMe && dateKey(new Date(message.timestamp)) === todayKey
+    ).length;
+
     const openConversations = this.data.conversations.filter(c => c.status === 'open').length;
     const closedConversations = this.data.conversations.filter(c => c.status === 'closed').length;
     const totalLeads = this.data.leads.length;
-    const convertedLeads = this.data.leads.filter(l => l.stageId === 'stage-fechado').length;
-    const totalPipelineValue = this.data.leads.reduce((acc, l) => acc + (l.value || 0), 0);
+    const totalPipelineValue = this.data.leads.reduce((acc, lead) => acc + (lead.value || 0), 0);
     const totalContacts = this.data.contacts.length;
     const connectedInstances = this.data.instances.filter(i => i.status === 'connected').length;
 
+    const stages = this.data.pipelines.flatMap(pipeline => pipeline.stages);
+    const convertedStageIds = stages
+      .filter(stage => /ganh|fechad|conclu/i.test(stage.title))
+      .map(stage => stage.id);
+    const convertedLeads = this.data.leads.filter(lead => convertedStageIds.includes(lead.stageId)).length;
+
     const stageMap: Record<string, { count: number; value: number }> = {};
-    INITIAL_PIPELINE.stages.forEach(s => { stageMap[s.id] = { count: 0, value: 0 }; });
-    this.data.leads.forEach(l => {
-      if (stageMap[l.stageId]) {
-        stageMap[l.stageId].count++;
-        stageMap[l.stageId].value += l.value || 0;
+    stages.forEach(stage => { stageMap[stage.id] = { count: 0, value: 0 }; });
+    this.data.leads.forEach(lead => {
+      if (stageMap[lead.stageId]) {
+        stageMap[lead.stageId].count++;
+        stageMap[lead.stageId].value += lead.value || 0;
       }
     });
 
-    const leadsByStage = INITIAL_PIPELINE.stages.map(s => ({
-      stageId: s.id,
-      stageName: s.title,
-      count: stageMap[s.id]?.count || 0,
-      value: stageMap[s.id]?.value || 0
+    const leadsByStage = stages.map(stage => ({
+      stageId: stage.id,
+      stageName: stage.title,
+      count: stageMap[stage.id]?.count || 0,
+      value: stageMap[stage.id]?.value || 0
     }));
-
     const conversionRate = totalLeads > 0 ? Math.round((convertedLeads / totalLeads) * 100) : 0;
 
-    const agentPerformance = INITIAL_USERS.filter(u => u.role !== 'super_admin').map(u => ({
-      agentName: u.name,
-      openChats: this.data.conversations.filter(c => c.assignedAgentId === u.id && c.status === 'open').length,
-      resolvedChats: Math.floor(Math.random() * 30) + 12,
-      avgResponseMin: parseFloat((Math.random() * 2 + 1.2).toFixed(1))
-    }));
+    const agentPerformance = this.data.users
+      .filter(user => user.role !== 'super_admin')
+      .map(user => ({
+        agentName: user.name,
+        openChats: this.data.conversations.filter(c => c.assignedAgentId === user.id && c.status === 'open').length,
+        resolvedChats: this.data.conversations.filter(c => c.assignedAgentId === user.id && c.status === 'closed').length,
+        // No per-agent response-time event model exists yet; do not fabricate this metric.
+        avgResponseMin: null
+      }));
+
+    const dayBuckets = Array.from({ length: 7 }, (_, index) => {
+      const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (6 - index));
+      const key = dateKey(day);
+      return {
+        key,
+        date: day.toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', ''),
+        sent: 0,
+        received: 0
+      };
+    });
+    const bucketByKey = new Map(dayBuckets.map(bucket => [bucket.key, bucket]));
+    validMessages.forEach(message => {
+      const key = dateKey(new Date(message.timestamp));
+      const bucket = bucketByKey.get(key);
+      if (!bucket) return;
+      if (message.fromMe) {
+        if (message.status !== 'failed') bucket.sent++;
+      } else {
+        bucket.received++;
+      }
+    });
 
     return {
       totalSent,
@@ -1631,18 +1676,10 @@ class DatabaseService {
       totalPipelineValue,
       totalContacts,
       connectedInstances,
-      todaySent: Math.round(totalSent * 0.18),
-      todayReceived: Math.round(totalReceived * 0.22),
+      todaySent,
+      todayReceived,
       conversionRate,
-      dailyMessages: [
-        { date: 'Segunda', sent: 320, received: 450 },
-        { date: 'Terça', sent: 480, received: 610 },
-        { date: 'Quarta', sent: 590, received: 720 },
-        { date: 'Quinta', sent: 640, received: 830 },
-        { date: 'Sexta', sent: 710, received: 940 },
-        { date: 'Sábado', sent: 230, received: 310 },
-        { date: 'Hoje', sent: Math.round(totalSent * 0.18), received: Math.round(totalReceived * 0.22) }
-      ],
+      dailyMessages: dayBuckets.map(({ date, sent, received }) => ({ date, sent, received })),
       leadsByStage,
       agentPerformance
     };
