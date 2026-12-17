@@ -1510,7 +1510,7 @@ class DatabaseService {
   }
 
   createApiKey(name: string, permissions: string[]): { key: string; apiKeyRecord: ApiKey } {
-    const rawKey = `wac_live_${Math.random().toString(36).substring(2, 10)}${Math.random().toString(36).substring(2, 10)}`;
+    const rawKey = `wac_live_${crypto.randomBytes(32).toString('hex')}`;
     const prefix = rawKey.substring(0, 12);
     const keyMasked = `${prefix}********************${rawKey.slice(-4)}`;
     const apiKeyRecord: ApiKey = {
