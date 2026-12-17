@@ -16,7 +16,7 @@ import {
   verifyToken
 } from './src/server/auth';
 import { AuthUser, LoginRequest, RegisterRequest, AuthResponse, UserRole } from './src/types';
-import { validateWebhookUrl } from './src/server/webhook-security';
+import { validatePublicHttpUrl } from './src/server/webhook-security';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -850,7 +850,7 @@ app.post('/api/webhooks', requirePermission('webhooks', 'write'), async (req, re
   const { url, description, events, secret } = req.body;
   if (!url) return res.status(400).json({ error: 'URL é obrigatória' });
   try {
-    await validateWebhookUrl(url);
+    await validatePublicHttpUrl(url);
   } catch (err: any) {
     return res.status(400).json({ error: err.message || 'URL de webhook inválida' });
   }
