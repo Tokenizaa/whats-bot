@@ -790,7 +790,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         instanceId,
         contact,
         conversation,
-        userMessage: messageContent
+        userMessage: messageContent,
+        isNewContact
       });
     } catch (err) {
       console.error('[Baileys] Erro ao processar mensagem:', err);
@@ -1445,14 +1446,46 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     contact: Contact;
     conversation: Conversation;
     userMessage: string;
+    isNewContact: boolean;
   }) {
     const config = db.getChatbotConfig();
     if (!config.enabled) return;
 
+    if (config.businessHours.enabled) {
+      const now = new Date();
+      const [startHour, startMinute] = config.businessHours.start.split(':').map(Number);
+      const [endHour, endMinute] = config.businessHours.end.split(':').map(Number);
+      const currentMinutes = now.getHours() * 60 + now.getMinutes();
+      const startMinutes = startHour * 60 + startMinute;
+      const endMinutes = endHour * 60 + endMinute;
+      const isWorkingDay = config.businessHours.workDays.includes(now.getDay());
+      const inBusinessHours = isWorkingDay &&
+        Number.isFinite(startMinutes) &&
+        Number.isFinite(endMinutes) &&
+        currentMinutes >= startMinutes &&
+        currentMinutes <= endMinutes;
+
+      if (!inBusinessHours) {
+        if (config.outOfOfficeMessage) {
+          void this.sendMessage(
+            context.instanceId,
+            context.contact.whatsappJid || context.contact.phone,
+            config.outOfOfficeMessage
+          ).catch(err => db.addLog('error', 'ai', `Falha ao enviar mensagem fora do expediente: ${err instanceof Error ? err.message : String(err)}`));
+        }
+        return;
+      }
+    }
+
+    const welcomePrefix = context.isNewContact && config.welcomeMessage
+      ? `${config.welcomeMessage.trim()}\n\n`
+      : '';
+
     const matchOption = config.menuOptions.find(opt => opt.key === context.userMessage.trim());
     if (matchOption) {
+      const response = welcomePrefix + matchOption.response;
       setTimeout(() => {
-        void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, matchOption.response)
+        void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, response)
           .catch(err => db.addLog('error', 'ai', `Falha ao enviar resposta de menu: ${err instanceof Error ? err.message : String(err)}`));
       }, 1000);
       return;
@@ -1461,12 +1494,30 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (config.aiEnabled) {
       setTimeout(async () => {
         try {
-          const aiReply = await aiService.generateChatbotReply(context.userMessage, [], config.aiPrompt);
-          if (aiReply) await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, aiReply);
+          const history = db.getMessages(context.conversation.id)
+            .slice(-11, -1)
+            .map(message => ({
+              role: message.fromMe ? 'model' as const : 'user' as const,
+              content: message.content
+            }));
+          const aiReply = await aiService.generateChatbotReply(context.userMessage, history, config.aiPrompt);
+          if (aiReply) {
+            await this.sendMessage(
+              context.instanceId,
+              context.contact.whatsappJid || context.contact.phone,
+              welcomePrefix + aiReply
+            );
+          } else if (welcomePrefix) {
+            await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, welcomePrefix.trim());
+          }
         } catch (err) {
           console.error('[Chatbot AI Error]', err);
+          db.addLog('error', 'ai', `Falha no chatbot: ${err instanceof Error ? err.message : String(err)}`);
         }
       }, 1800);
+    } else if (welcomePrefix) {
+      void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, welcomePrefix.trim())
+        .catch(err => db.addLog('error', 'ai', `Falha ao enviar boas-vindas: ${err instanceof Error ? err.message : String(err)}`));
     }
   }
 
