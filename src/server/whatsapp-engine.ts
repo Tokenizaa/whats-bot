@@ -88,11 +88,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     // Handle graceful shutdown
     this.setupGracefulShutdown();
 
-    // Restore existing sessions on startup (não bloqueia o listen do servidor;
-    // executado no próximo tick do event loop para não impedir o app.listen)
-    setTimeout(() => {
-      this.restoreSessions();
-    }, 0);
+    // Reconcile persisted instance state immediately; never expose stale "connected".
+    void this.restoreSessions();
   }
 
   private setupGracefulShutdown() {
@@ -174,14 +171,30 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     try {
       const instances = db.getInstances().filter(i => i.provider === 'baileys');
       for (const instance of instances) {
-        // The persisted auth file, not the last UI status, is the source of truth.
-        // A process crash can leave a paired session marked as disconnected.
+        // Persisted DB status is not proof of a live socket. Reconcile each instance.
         const credsPath = path.join(this.sessionsDir, instance.id, 'creds.json');
         if (fs.existsSync(credsPath)) {
+          db.updateInstance(instance.id, { status: 'reconnecting', qrCode: undefined, pairingCode: undefined });
+          this.broadcast('instance.updated', { instanceId: instance.id, status: 'reconnecting' });
           console.log(`[Baileys] Restaurando sessão para ${instance.name} (${instance.id})`);
           await this.connectBaileys(instance.id).catch(err => {
             console.error(`[Baileys] Falha ao restaurar ${instance.id}:`, err.message);
+            db.updateInstance(instance.id, {
+              status: 'error',
+              qrCode: undefined,
+              pairingCode: undefined,
+              failureReason: `Falha ao restaurar sessão: ${err.message}`
+            });
+            this.broadcast('instance.updated', { instanceId: instance.id, status: 'error' });
           });
+        } else if (instance.status === 'connected' || instance.status === 'connecting' || instance.status === 'reconnecting') {
+          db.updateInstance(instance.id, {
+            status: 'disconnected',
+            qrCode: undefined,
+            pairingCode: undefined,
+            failureReason: 'Credenciais Baileys não encontradas neste armazenamento'
+          });
+          this.broadcast('instance.updated', { instanceId: instance.id, status: 'disconnected' });
         }
       }
     } catch (err) {
@@ -198,13 +211,29 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     return db.updateMessageStatusByProviderId(message.instanceId, message.providerMessageId, pendingStatus) || message;
   }
 
+  private isSessionReady(session?: BaileysSession): boolean {
+    if (!session?.isConnected || !session.socket) return false;
+    // A close event may be queued while the WebSocket is already closing.
+    const readyState = (session.socket as any).ws?.readyState;
+    return readyState === undefined || readyState === 1;
+  }
+
+  getActiveSessionCount(): number {
+    return Array.from(this.baileysSessions.values()).filter(session => this.isSessionReady(session)).length;
+  }
+
   getStatus(instanceId: string): InstanceStatus {
     const inst = db.getInstance(instanceId);
     if (!inst) return 'disconnected';
     if (inst.provider === 'baileys') {
       const session = this.baileysSessions.get(instanceId);
-      if (session?.isConnected) return 'connected';
-      if (inst.status === 'connected') return 'reconnecting';
+      if (this.isSessionReady(session)) return 'connected';
+      if (session?.qrCode) return 'qrcode';
+      if (session) return 'reconnecting';
+      if (inst.status === 'connected' || inst.status === 'connecting' || inst.status === 'reconnecting') {
+        const credsPath = path.join(this.sessionsDir, instanceId, 'creds.json');
+        return fs.existsSync(credsPath) ? 'reconnecting' : 'disconnected';
+      }
     }
     return inst.status;
   }
@@ -977,7 +1006,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
     if (instance.provider !== 'baileys') throw new Error('Provedor da instância não suportado');
     const activeSession = this.baileysSessions.get(instanceId);
-    if (!activeSession?.isConnected) throw new Error('Instância Baileys não conectada');
+    if (!this.isSessionReady(activeSession)) throw new Error('Instância Baileys não conectada ou socket não está aberto');
 
     const recipient = normalizeContactAddress(toPhone);
     const cleanPhone = recipient.phone;
@@ -1078,8 +1107,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     fileName?: string
   ) {
     const session = this.baileysSessions.get(instanceId);
-    if (!session || !session.isConnected || !session.socket) {
-      throw new Error('Instância Baileys não conectada');
+    if (!this.isSessionReady(session)) {
+      throw new Error('Instância Baileys não conectada ou socket não está aberto');
     }
 
     const jid = normalizeContactAddress(toPhone).jid;
@@ -1169,7 +1198,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!product) throw new Error('Produto não encontrado no catálogo');
     const instance = db.getInstance(instanceId);
     if (!instance || instance.provider !== 'baileys') throw new Error('Instância Baileys não encontrada');
-    if (!this.baileysSessions.get(instanceId)?.isConnected) throw new Error('Instância Baileys não conectada');
+    if (!this.isSessionReady(this.baileysSessions.get(instanceId))) throw new Error('Instância Baileys não conectada ou socket não está aberto');
 
     const recipient = normalizeContactAddress(toPhone);
     const cleanPhone = recipient.phone;
@@ -1223,7 +1252,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!interactiveData) throw new Error('Dados interativos inválidos');
     const instance = db.getInstance(instanceId);
     if (!instance || instance.provider !== 'baileys') throw new Error('Instância Baileys não encontrada');
-    if (!this.baileysSessions.get(instanceId)?.isConnected) throw new Error('Instância Baileys não conectada');
+    if (!this.isSessionReady(this.baileysSessions.get(instanceId))) throw new Error('Instância Baileys não conectada ou socket não está aberto');
 
     const recipient = normalizeContactAddress(toPhone);
     const cleanPhone = recipient.phone;
