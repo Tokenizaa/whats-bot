@@ -865,14 +865,24 @@ app.post('/api/webhooks/:id/test', requirePermission('webhooks', 'write'), async
   const wh = db.getWebhooks().find(w => w.id === req.params.id);
   if (!wh) return res.status(404).json({ error: 'Webhook não encontrado' });
 
-  await whatsappEngine.dispatchWebhooks('ping.test', {
+  if (!wh.isActive) return res.status(409).json({ error: 'Ative o webhook antes de testar' });
+
+  const results = await whatsappEngine.dispatchWebhooks('ping.test', {
     test: true,
     webhookId: wh.id,
     timestamp: new Date().toISOString(),
-    message: 'Disparo de teste da plataforma WA Connect'
-  });
+    message: 'Disparo de teste da plataforma WhatsBot'
+  }, wh.id);
+  const delivery = results[0];
 
-  res.json({ message: 'Disparo de teste enviado', webhook: wh });
+  if (!delivery?.ok) {
+    return res.status(502).json({
+      error: 'O endpoint não confirmou o recebimento do teste',
+      delivery: delivery || null
+    });
+  }
+
+  res.json({ message: 'Webhook respondeu com sucesso', webhook: wh, delivery });
 });
 
 app.get('/api/webhooks/logs', (req, res) => {
