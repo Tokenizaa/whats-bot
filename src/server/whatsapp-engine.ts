@@ -113,7 +113,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
           if (session.socket) {
             // Process shutdown must preserve the paired device credentials.
-            session.socket.end(new Error(`Process shutdown: ${signal}`));
+            session.socket.end();
           }
         } catch (err) {
           console.warn(`[Baileys] Error during shutdown for ${instanceId}:`, err);
@@ -365,7 +365,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
           if (existingSession.qrTimeout) clearTimeout(existingSession.qrTimeout);
           // A technical socket replacement must never log the WhatsApp device out.
-          existingSession.socket.end(new Error('Replacing obsolete Baileys socket'));
+          existingSession.socket.end();
         } catch {}
         this.baileysSessions.delete(instanceId);
       }
@@ -933,7 +933,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
       session.isConnected = false;
-      session.socket.end(new Error('Baileys transport restart requested'));
+      session.socket.end();
     }
     this.connectingPromises.delete(instanceId);
     db.updateInstance(instanceId, { status: 'reconnecting', qrCode: undefined, pairingCode: undefined });
