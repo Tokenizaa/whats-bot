@@ -151,6 +151,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       session?.retryCount || 0
     );
     if (currentAttempt >= this.MAX_RETRIES) {
+      if (session) {
+        this.baileysSessions.delete(instanceId);
+        if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
+        session.isConnected = false;
+        session.socket.end(new Error('Baileys reconnection limit reached'));
+      }
       db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao reconectar após várias tentativas' });
       this.broadcast('instance.updated', { instanceId, status: 'error' });
       db.addLog('error', 'baileys', `Instância "${instance.name}" falhou ao reconectar após ${this.MAX_RETRIES} tentativas.`);
@@ -257,6 +263,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const session = this.baileysSessions.get(instanceId);
       if (this.isSessionReady(session)) return 'connected';
       if (session?.qrCode) return 'qrcode';
+      if (session && inst.status === 'error') return 'error';
       if (session) return 'reconnecting';
       if (inst.status === 'connected' || inst.status === 'connecting' || inst.status === 'reconnecting' || inst.status === 'qrcode') {
         const credsPath = path.join(this.sessionsDir, instanceId, 'creds.json');
