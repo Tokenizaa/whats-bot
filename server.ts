@@ -184,7 +184,7 @@ app.post('/api/auth/login', rateLimit(10, 60000), async (req, res) => {
     }
 
     const session = db.createAuthSession(user.id, req.ip, req.get('user-agent'));
-    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role });
+    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role, sid: session.id });
     const refreshToken = session.refreshToken;
 
     db.updateAuthUserLastLogin(user.id);
@@ -257,7 +257,7 @@ app.post('/api/auth/refresh', async (req, res) => {
 
     db.deleteAuthSession(session.token);
     const newSession = db.createAuthSession(user.id, req.ip, req.get('user-agent'));
-    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role });
+    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role, sid: newSession.id });
 
     const { passwordHash, ...userWithoutPassword } = user;
     res.json({
