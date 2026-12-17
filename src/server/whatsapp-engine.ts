@@ -12,7 +12,6 @@ import {
   Browsers,
   proto,
   jidNormalizedUser,
-  generateMessageID,
   downloadMediaMessage,
   type WAMessage,
   type AnyMessageContent,
@@ -563,12 +562,33 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       socket.ev.on('messages.update', async (updates: Array<{ key: proto.IMessageKey; update: Partial<proto.IWebMessageInfo> }>) => {
         if (this.baileysSessions.get(instanceId) !== session) return;
         for (const { key, update } of updates) {
-          if (update.status) {
-            const statusStr = typeof update.status === 'string' ? update.status : String(update.status);
+          if (!key.id || (update.status === undefined && !update.messageStubType && !update.error)) continue;
+
+          // Baileys WebMessageInfo.Status: ERROR=0, PENDING=1,
+          // SERVER_ACK=2, DELIVERY_ACK=3, READ=4, PLAYED=5.
+          const numericStatus = typeof update.status === 'number' ? update.status : Number(update.status);
+          const statusByCode: Record<number, ChatMessage['status']> = {
+            0: 'failed',
+            1: 'pending',
+            2: 'sent',
+            3: 'delivered',
+            4: 'read',
+            5: 'read'
+          };
+          const status = update.error
+            ? 'failed'
+            : statusByCode[numericStatus] ||
+              (String(update.status).toUpperCase() === 'ERROR'
+                ? 'failed'
+                : String(update.status).toLowerCase() as ChatMessage['status']);
+          const saved = db.updateMessageStatusByProviderId(instanceId, key.id, status);
+          if (saved) {
             this.broadcast('message.status', {
               instanceId,
-              messageId: key.id,
-              status: statusStr === 'ERROR' ? 'failed' : statusStr.toLowerCase()
+              messageId: saved.id,
+              providerMessageId: key.id,
+              conversationId: saved.conversationId,
+              status
             });
           }
         }
@@ -937,9 +957,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
     // Envio via Baileys (único provedor)
-    if (instance?.provider === 'baileys') {
-      await this.sendBaileysMessage(instanceId, recipient.jid, content, type, mediaUrl, fileName);
-    }
+    const sentMessage = await this.sendBaileysMessage(instanceId, recipient.jid, content, type, mediaUrl, fileName);
 
     const message = db.addMessage({
       conversationId: conversation.id,
@@ -950,7 +968,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       content,
       mediaUrl,
       fileName,
-      status: 'sent'
+      status: 'sent',
+      providerMessageId: sentMessage.key.id,
+      providerJid: sentMessage.key.remoteJid || recipient.jid
     });
 
     db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}]`);
@@ -983,12 +1003,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     const jid = this.toJid(toPhone);
-    const messageId = generateMessageID();
+    let sentMessage: WAMessage | undefined;
 
     try {
       switch (type) {
         case 'text':
-          await session.socket.sendMessage(jid, { text: content }, { quoted: undefined });
+          sentMessage = await session.socket.sendMessage(jid, { text: content }, { quoted: undefined });
           break;
 
         case 'image':
@@ -996,7 +1016,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             const buffer = mediaUrl.startsWith('data:')
               ? Buffer.from(mediaUrl.split(',')[1], 'base64')
               : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
-            await session.socket.sendMessage(jid, {
+            sentMessage = await session.socket.sendMessage(jid, {
               image: buffer,
               caption: content || '',
               fileName: fileName || 'image.jpg'
@@ -1009,7 +1029,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             const buffer = mediaUrl.startsWith('data:')
               ? Buffer.from(mediaUrl.split(',')[1], 'base64')
               : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
-            await session.socket.sendMessage(jid, {
+            sentMessage = await session.socket.sendMessage(jid, {
               video: buffer,
               caption: content || '',
               fileName: fileName || 'video.mp4',
@@ -1023,7 +1043,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             const buffer = mediaUrl.startsWith('data:')
               ? Buffer.from(mediaUrl.split(',')[1], 'base64')
               : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
-            await session.socket.sendMessage(jid, {
+            sentMessage = await session.socket.sendMessage(jid, {
               audio: buffer,
               mimetype: 'audio/ogg; codecs=opus',
               fileName: fileName || 'audio.ogg'
@@ -1036,7 +1056,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             const buffer = mediaUrl.startsWith('data:')
               ? Buffer.from(mediaUrl.split(',')[1], 'base64')
               : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
-            await session.socket.sendMessage(jid, {
+            sentMessage = await session.socket.sendMessage(jid, {
               document: buffer,
               fileName: fileName || 'document.pdf',
               mimetype: 'application/pdf',
@@ -1049,17 +1069,21 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           // content should be "lat,lon"
           const [lat, lon] = content.split(',').map(Number);
           if (!isNaN(lat) && !isNaN(lon)) {
-            await session.socket.sendMessage(jid, {
+            sentMessage = await session.socket.sendMessage(jid, {
               location: { degreesLatitude: lat, degreesLongitude: lon, name: fileName }
             });
           }
           break;
 
         default:
-          await session.socket.sendMessage(jid, { text: content });
+          sentMessage = await session.socket.sendMessage(jid, { text: content });
       }
 
-      db.addLog('info', 'baileys', `Mensagem ${type} enviada via Baileys para +${toPhone}`);
+      if (!sentMessage?.key?.id) {
+        throw new Error('Baileys não retornou a chave da mensagem enviada');
+      }
+      db.addLog('info', 'baileys', `Mensagem ${type} enviada via Baileys para ${jid}`);
+      return sentMessage;
     } catch (err: any) {
       db.addLog('error', 'baileys', `Falha ao enviar via Baileys: ${err.message}`);
       throw err;
@@ -1087,11 +1111,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     // Baileys envia o produto como imagem com legenda + texto descritivo
     const productText = `*${product.title}*\n${product.description}\n\n💰 *R$ ${product.price.toFixed(2)}*\n📦 SKU: ${product.sku}`;
 
-    if (product.imageUrl) {
-      await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'image', product.imageUrl, `${product.sku}.jpg`);
-    } else {
-      await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'text');
-    }
+    const sentMessage = product.imageUrl
+      ? await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'image', product.imageUrl, `${product.sku}.jpg`)
+      : await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'text');
 
     const message = db.addMessage({
       conversationId: conversation.id,
@@ -1101,6 +1123,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type: 'product',
       content: `Produto: ${product.title} (R$ ${product.price.toFixed(2)})`,
       status: 'sent',
+      providerMessageId: sentMessage.key.id,
+      providerJid: sentMessage.key.remoteJid || recipient.jid,
       productData: {
         productId: product.id,
         title: product.title,
