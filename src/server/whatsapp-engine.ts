@@ -67,6 +67,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   private connectingPromises: Map<string, Promise<{ qrCode?: string; pairingCode?: string }>> = new Map();
   private connectionCancels: Map<string, (reason: Error) => void> = new Map();
   private pendingReceiptStatuses: Map<string, ChatMessage['status']> = new Map();
+  private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
+  private reconnectAttempts: Map<string, number> = new Map();
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
@@ -97,7 +99,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       console.log(`[Baileys] Received ${signal}, initiating graceful shutdown...`);
       this.isShuttingDown = true;
 
-      // Stop health monitor and disconnect all sessions cleanly
+      // Stop scheduled reconnections before closing sockets.
+      for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
+      this.reconnectTimers.clear();
+      this.reconnectAttempts.clear();
+
+      // Disconnect all sessions cleanly.
       for (const [instanceId, session] of this.baileysSessions.entries()) {
         this.baileysSessions.delete(instanceId);
         try {
@@ -133,30 +140,44 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   }
 
   private handleReconnection(instanceId: string) {
-    const session = this.baileysSessions.get(instanceId);
-    if (!session || this.isShuttingDown || session.reconnectTimeout) return;
+    if (this.isShuttingDown || this.reconnectTimers.has(instanceId)) return;
 
     const instance = db.getInstance(instanceId);
     if (!instance || instance.provider !== 'baileys') return;
 
-    console.log(`[Baileys:${instanceId}] Scheduling reconnection attempt ${session.retryCount + 1}/${this.MAX_RETRIES}...`);
+    const session = this.baileysSessions.get(instanceId);
+    const currentAttempt = Math.max(
+      this.reconnectAttempts.get(instanceId) || 0,
+      session?.retryCount || 0
+    );
+    if (currentAttempt >= this.MAX_RETRIES) {
+      db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao reconectar após várias tentativas' });
+      this.broadcast('instance.updated', { instanceId, status: 'error' });
+      db.addLog('error', 'baileys', `Instância "${instance.name}" falhou ao reconectar após ${this.MAX_RETRIES} tentativas.`);
+      return;
+    }
+
+    const nextAttempt = currentAttempt + 1;
+    this.reconnectAttempts.set(instanceId, nextAttempt);
+    console.log(`[Baileys:${instanceId}] Scheduling reconnection attempt ${nextAttempt}/${this.MAX_RETRIES}...`);
 
     db.updateInstance(instanceId, { status: 'reconnecting' });
     this.broadcast('instance.updated', { instanceId, status: 'reconnecting' });
 
-    const delay = this.calculateRetryDelay(session.retryCount);
+    const delay = this.calculateRetryDelay(currentAttempt);
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(instanceId);
+      if (session) session.reconnectTimeout = undefined;
+      if (this.isShuttingDown) return;
+      // If a manual/new connection replaced this socket, its lifecycle owns the instance.
+      if (session && this.baileysSessions.has(instanceId) && this.baileysSessions.get(instanceId) !== session) return;
 
-    session.reconnectTimeout = setTimeout(() => {
-      session.reconnectTimeout = undefined;
-      if (this.isShuttingDown || this.baileysSessions.get(instanceId) !== session) return;
-      session.retryCount++;
-      this.connectBaileys(instanceId).catch(err => {
-        console.error(`[Baileys:${instanceId}] Reconnection failed:`, err);
-        // If we haven't exceeded max retries, schedule another
-        if (session.retryCount < this.MAX_RETRIES) {
+      void this.connectBaileys(instanceId, nextAttempt).catch(err => {
+        console.error(`[Baileys:${instanceId}] Reconnection attempt ${nextAttempt} failed:`, err);
+        if (this.reconnectAttempts.get(instanceId) !== nextAttempt) return;
+        if (nextAttempt < this.MAX_RETRIES) {
           this.handleReconnection(instanceId);
         } else {
-          console.error(`[Baileys:${instanceId}] Max retries (${this.MAX_RETRIES}) reached, giving up`);
           db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao reconectar após várias tentativas' });
           this.broadcast('instance.updated', { instanceId, status: 'error' });
           db.addLog('error', 'baileys', `Instância "${instance.name}" falhou ao reconectar após ${this.MAX_RETRIES} tentativas.`);
@@ -164,7 +185,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       });
     }, delay);
 
-    session.reconnectTimeout.unref?.();
+    this.reconnectTimers.set(instanceId, timer);
+    if (session) session.reconnectTimeout = timer;
+    timer.unref?.();
   }
 
   private async restoreSessions() {
@@ -244,11 +267,16 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       throw new Error(`Instância ${instanceId} não encontrada`);
     }
 
+    const pendingReconnect = this.reconnectTimers.get(instanceId);
+    if (pendingReconnect) clearTimeout(pendingReconnect);
+    this.reconnectTimers.delete(instanceId);
+    this.reconnectAttempts.delete(instanceId);
+
     // Baileys é o único provedor suportado
     return this.connectBaileys(instanceId);
   }
 
-  private async connectBaileys(instanceId: string): Promise<{ qrCode?: string; pairingCode?: string }> {
+  private async connectBaileys(instanceId: string, retryCount = 0): Promise<{ qrCode?: string; pairingCode?: string }> {
     const instance = db.getInstance(instanceId);
     if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
 
@@ -388,7 +416,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         socket,
         instanceId,
         isConnected: false,
-        retryCount: 0,
+        retryCount,
         lastActivity: new Date(),
         connectionAttemptId
       };
@@ -455,6 +483,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrTimeout = undefined;
           session.isConnected = true;
           session.retryCount = 0;
+          this.reconnectAttempts.delete(instanceId);
 
           const connectedJid = socket.user?.id?.split(':')[0];
           const phone = connectedJid?.endsWith('@s.whatsapp.net')
@@ -931,6 +960,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!instance) return;
 
     // Close Baileys socket
+    const pendingReconnect = this.reconnectTimers.get(instanceId);
+    if (pendingReconnect) clearTimeout(pendingReconnect);
+    this.reconnectTimers.delete(instanceId);
+    this.reconnectAttempts.delete(instanceId);
     const session = this.baileysSessions.get(instanceId);
     this.connectionCancels.get(instanceId)?.(new Error('Connection explicitly disconnected'));
     this.connectionCancels.delete(instanceId);
@@ -970,6 +1003,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   }
 
   async restart(instanceId: string): Promise<void> {
+    const pendingReconnect = this.reconnectTimers.get(instanceId);
+    if (pendingReconnect) clearTimeout(pendingReconnect);
+    this.reconnectTimers.delete(instanceId);
+    this.reconnectAttempts.delete(instanceId);
     const session = this.baileysSessions.get(instanceId);
     if (!db.getInstance(instanceId)) throw new Error('Instância não encontrada');
 
