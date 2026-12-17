@@ -107,6 +107,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // Stop health monitor and disconnect all sessions cleanly
       for (const [instanceId, session] of this.baileysSessions.entries()) {
+        this.baileysSessions.delete(instanceId);
         try {
           if (session.pingInterval) clearInterval(session.pingInterval);
           if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
@@ -272,9 +273,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     try {
       const instances = db.getInstances().filter(i => i.provider === 'baileys');
       for (const instance of instances) {
-        // Somente tenta restaurar se já estiver conectada ou em erro (reconexão automática).
-        // NÃO restaura status 'qrcode': o QR pode ter expirado e deve ser gerado novamente.
-        if (instance.status === 'connected' || instance.status === 'error') {
+        // The persisted auth file, not the last UI status, is the source of truth.
+        // A process crash can leave a paired session marked as disconnected.
+        const credsPath = path.join(this.sessionsDir, instance.id, 'creds.json');
+        if (fs.existsSync(credsPath)) {
           console.log(`[Baileys] Restaurando sessão para ${instance.name} (${instance.id})`);
           await this.connectBaileys(instance.id).catch(err => {
             console.error(`[Baileys] Falha ao restaurar ${instance.id}:`, err.message);
@@ -330,6 +332,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     // Cria a promise que será resolvida quando o QR chegar, a conexão abrir, ou houver timeout
     let qrResolve: ((value: { qrCode?: string; pairingCode?: string }) => void) | undefined;
     let qrReject: ((err: Error) => void) | undefined;
+    let attemptRetired = false;
 
     const qrPromise = new Promise<{ qrCode?: string; pairingCode?: string }>((resolve, reject) => {
       qrResolve = resolve;
@@ -360,6 +363,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       // Isso impede que o socket antigo seja reutilizado com credenciais ou QR expirado.
       if (existingSession) {
         console.log(`[Baileys:${instanceId}] Descartando sessão antiga antes de nova tentativa`);
+        this.baileysSessions.delete(instanceId);
         try {
           if (existingSession.pingInterval) clearInterval(existingSession.pingInterval);
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
@@ -541,6 +545,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         }
 
         if (connection === 'close') {
+          attemptRetired = true;
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
           session.qrTimeout = undefined;
           if (qrResolve) {
@@ -672,6 +677,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         console.error(`[Baileys:${instanceId}] QR timeout after 30s; retiring socket attempt ${connectionAttemptId}`);
         // Retire ownership before ending the socket so its close event cannot
         // schedule a reconnect for an attempt that has already timed out.
+        attemptRetired = true;
         this.baileysSessions.delete(instanceId);
         session.isConnected = false;
         if (session.pingInterval) clearInterval(session.pingInterval);
@@ -691,8 +697,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       return result;
     } catch (err: any) {
       console.error(`[Baileys] Erro ao conectar ${instanceId}:`, err);
-      db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
-      this.broadcast('instance.updated', { instanceId, status: 'error' });
+      if (!attemptRetired) {
+        db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
+        this.broadcast('instance.updated', { instanceId, status: 'error' });
+      }
       db.addLog('error', 'baileys', `Erro na conexão "${instanceId}": ${err.message}`);
       if (qrReject) {
         qrReject!(err);
