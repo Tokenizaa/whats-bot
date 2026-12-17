@@ -34,13 +34,13 @@ export function isPublicIpAddress(address: string): boolean {
   return false;
 }
 
-export async function validateWebhookUrl(rawUrl: string): Promise<URL> {
+export async function validatePublicHttpUrl(rawUrl: string): Promise<URL> {
   const url = new URL(rawUrl);
   if (!['http:', 'https:'].includes(url.protocol)) {
-    throw new Error('Webhook URL deve usar HTTP ou HTTPS');
+    throw new Error('URL deve usar HTTP ou HTTPS');
   }
   if (url.username || url.password) {
-    throw new Error('Webhook URL não pode conter credenciais embutidas');
+    throw new Error('URL não pode conter credenciais embutidas');
   }
 
   const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
