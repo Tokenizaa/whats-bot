@@ -1392,7 +1392,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (matchOption) {
       setTimeout(() => {
         void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, matchOption.response)
-          .catch(err => db.addLog('error', 'chatbot', `Falha ao enviar resposta de menu: ${err instanceof Error ? err.message : String(err)}`));
+          .catch(err => db.addLog('error', 'ai', `Falha ao enviar resposta de menu: ${err instanceof Error ? err.message : String(err)}`));
       }, 1000);
       return;
     }
