@@ -858,7 +858,7 @@ app.post('/api/webhooks', requirePermission('webhooks', 'write'), async (req, re
     url,
     description: description || '',
     events: events || ['*'],
-    secret: secret || `whsec_${crypto.randomBytes(12).toString('hex')}`,
+    secret: secret || `whsec_${crypto.randomBytes(32).toString('hex')}`,
     isActive: true
   });
   res.status(201).json(wh);
