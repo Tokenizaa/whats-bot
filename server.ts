@@ -419,6 +419,9 @@ app.delete('/api/instances/:id', requirePermission('instances', 'write'), (req, 
 // Connection is asynchronous: start the Baileys socket and return immediately.
 // QR/open/error state is delivered through the existing SSE event stream.
 const startInstanceConnection = (instanceId: string, res: any) => {
+  if (!db.getInstance(instanceId)) {
+    return res.status(404).json({ error: 'Instância não encontrada' });
+  }
   void whatsappEngine.connect(instanceId).catch((err: any) => {
     console.error(`[API] Baileys connection start failed for ${instanceId}:`, err);
   });
