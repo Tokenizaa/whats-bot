@@ -864,8 +864,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const buffer = await downloadMediaMessage(waMsg, 'buffer', {}, { reuploadRequest: async () => waMsg, logger: { level: 'silent', child: () => ({}) } as any });
       if (buffer.length > maxMediaBytes) throw new Error('Mídia recebida excede o limite de 25 MB');
       const base64 = buffer.toString('base64');
-      const mimeType = (mediaMessage as any)?.mimetype ||
+      const rawMimeType = (mediaMessage as any)?.mimetype ||
         (mediaType === 'image' ? 'image/jpeg' : mediaType === 'video' ? 'video/mp4' : mediaType === 'audio' ? 'audio/ogg' : 'application/octet-stream');
+      const mimeType = String(rawMimeType).split(';')[0].trim();
 
       return {
         url: `data:${mimeType};base64,${base64}`,
