@@ -1324,8 +1324,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         for (const action of auto.actions) {
           if (action.type === 'send_message' && action.config.message) {
-            setTimeout(async () => {
-              await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, action.config.message);
+            setTimeout(() => {
+              void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, action.config.message)
+                .catch(err => db.addLog('error', 'automation', `Falha ao enviar mensagem da regra "${auto.title}": ${err instanceof Error ? err.message : String(err)}`));
             }, 1000);
           } else if (action.type === 'create_lead') {
             const existingLead = db.getLeads().find(l => l.contactId === context.contact.id);
@@ -1379,8 +1380,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     const matchOption = config.menuOptions.find(opt => opt.key === context.userMessage.trim());
     if (matchOption) {
-      setTimeout(async () => {
-        await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, matchOption.response);
+      setTimeout(() => {
+        void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, matchOption.response)
+          .catch(err => db.addLog('error', 'chatbot', `Falha ao enviar resposta de menu: ${err instanceof Error ? err.message : String(err)}`));
       }, 1000);
       return;
     }
