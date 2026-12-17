@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isPublicIpAddress, validateWebhookUrl } from './webhook-security';
+import { isPublicIpAddress, validatePublicHttpUrl } from './webhook-security';
 
 test('blocks loopback, private, link-local, and reserved IPv4 addresses', () => {
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.1.1', '100.64.0.1', '224.0.0.1']) {
@@ -24,8 +24,8 @@ test('allows public IPv6 addresses', () => {
 });
 
 test('rejects non-HTTP schemes and local webhook destinations', async () => {
-  await assert.rejects(() => validateWebhookUrl('file:///etc/passwd'));
-  await assert.rejects(() => validateWebhookUrl('http://localhost:3000/hook'));
-  await assert.rejects(() => validateWebhookUrl('http://127.0.0.1/hook'));
-  await assert.rejects(() => validateWebhookUrl('https://user:pass@example.com/hook'));
+  await assert.rejects(() => validatePublicHttpUrl('file:///etc/passwd'));
+  await assert.rejects(() => validatePublicHttpUrl('http://localhost:3000/hook'));
+  await assert.rejects(() => validatePublicHttpUrl('http://127.0.0.1/hook'));
+  await assert.rejects(() => validatePublicHttpUrl('https://user:pass@example.com/hook'));
 });
