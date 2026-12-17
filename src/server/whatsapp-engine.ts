@@ -1358,7 +1358,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     });
 
     await this.processAutomations({ instanceId, contact, conversation, message, isNewContact });
-    await this.processChatbot({ instanceId, contact, conversation, userMessage: content });
+    await this.processChatbot({ instanceId, contact, conversation, userMessage: content, isNewContact });
 
     return message;
   }
