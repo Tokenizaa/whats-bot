@@ -422,7 +422,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.isConnected = true;
           session.retryCount = 0;
 
-          const phone = socket.user?.id?.split(':')[0]?.replace('@s.whatsapp.net', '');
+          const connectedJid = socket.user?.id?.split(':')[0];
+          const phone = connectedJid?.endsWith('@s.whatsapp.net')
+            ? connectedJid.split('@')[0]
+            : undefined;
+          const connectedIdentity = phone ? `+${phone}` : (connectedJid || 'identidade não informada');
 
           db.updateInstance(instanceId, {
             status: 'connected',
@@ -431,21 +435,18 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             pairingCode: undefined,
             lastConnectedAt: new Date().toISOString(),
             failureReason: undefined,
-            profileName: socket.user?.name || `WhatsApp - ${phone}`,
+            profileName: socket.user?.name || (phone ? `WhatsApp - ${phone}` : 'WhatsApp conectado'),
             uptimeSeconds: Math.floor((Date.now() - session.lastActivity.getTime()) / 1000)
           });
 
           session.qrCode = undefined;
           session.phone = phone;
 
-          // Connection health is determined by Baileys connection.update events;
-          // no custom IQ ping is sent here.
+          this.broadcast('instance.updated', { instanceId, status: 'connected', phone, jid: connectedJid });
+          await this.dispatchWebhooks('instance.connected', { instanceId, phone, jid: connectedJid });
 
-          this.broadcast('instance.updated', { instanceId, status: 'connected', phone });
-          await this.dispatchWebhooks('instance.connected', { instanceId, phone });
-
-          db.addLog('info', 'baileys', `Instância "${instance.name}" (${instanceId}) CONECTADA ao +${phone}`);
-          console.log(`[Baileys:${instanceId}] Conexão estabelecida com +${phone}`);
+          db.addLog('info', 'baileys', `Instância "${instance.name}" (${instanceId}) CONECTADA: ${connectedIdentity}`);
+          console.log(`[Baileys:${instanceId}] Conexão estabelecida: ${connectedIdentity}`);
 
           // Resolve promise se ainda não resolvida (conexão sem QR, já autenticada via credenciais)
           if (qrResolve) {
