@@ -676,7 +676,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         session.isConnected = false;
         if (session.pingInterval) clearInterval(session.pingInterval);
         if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-        session.socket.end(timeoutError);
+        session.socket.end();
         qrResolve = undefined;
         db.updateInstance(instanceId, { status: 'error', failureReason: timeoutError.message });
         this.broadcast('instance.updated', { instanceId, status: 'error' });
