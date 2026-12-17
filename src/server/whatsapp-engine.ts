@@ -18,6 +18,7 @@ import {
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger';
 import Boom from '@hapi/boom';
 import { normalizeContactAddress, resolveIncomingIdentity } from './whatsapp-identity';
+import { validateWebhookUrl } from './webhook-security';
 import { db } from './db';
 import { aiService } from './ai-service';
 import {
@@ -1396,14 +1397,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const signature = crypto.createHmac('sha256', wh.secret || 'wac_secret').update(payloadString).digest('hex');
 
       try {
-        const target = new URL(wh.url);
-        if (!['http:', 'https:'].includes(target.protocol)) {
-          throw new Error('Webhook URL deve usar HTTP ou HTTPS');
-        }
-        if (target.username || target.password) {
-          throw new Error('Webhook URL não pode conter credenciais embutidas');
-        }
-
+        const target = await validateWebhookUrl(wh.url);
         const response = await fetch(target, {
           method: 'POST',
           redirect: 'manual',
