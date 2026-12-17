@@ -1382,8 +1382,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
   // ========== WEBHOOKS ==========
 
-  async dispatchWebhooks(event: string, payload: any) {
-    const webhooks = db.getWebhooks().filter(w => w.isActive && (w.events.includes(event) || w.events.includes('*')));
+  async dispatchWebhooks(event: string, payload: any, onlyWebhookId?: string): Promise<Array<{ webhookId: string; statusCode: number; ok: boolean; response: string }>> {
+    const webhooks = db.getWebhooks().filter(w =>
+      w.isActive &&
+      (!onlyWebhookId || w.id === onlyWebhookId) &&
+      (w.events.includes(event) || w.events.includes('*'))
+    );
+    const results: Array<{ webhookId: string; statusCode: number; ok: boolean; response: string }> = [];
 
     for (const wh of webhooks) {
       const startTime = Date.now();
@@ -1391,29 +1396,36 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const signature = crypto.createHmac('sha256', wh.secret || 'wac_secret').update(payloadString).digest('hex');
 
       try {
-        let status = 200;
-        let responseText = '{"status":"ok"}';
-
-        if (wh.url.startsWith('http') && !wh.url.includes('webhook.site') && !wh.url.includes('example.com')) {
-          const res = await fetch(wh.url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-WAConnect-Event': event,
-              'X-WAConnect-Signature': signature
-            },
-            body: payloadString,
-            signal: AbortSignal.timeout(4000)
-          });
-          status = res.status;
-          responseText = await res.text();
+        const target = new URL(wh.url);
+        if (!['http:', 'https:'].includes(target.protocol)) {
+          throw new Error('Webhook URL deve usar HTTP ou HTTPS');
+        }
+        if (target.username || target.password) {
+          throw new Error('Webhook URL não pode conter credenciais embutidas');
         }
 
+        const response = await fetch(target, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-WAConnect-Event': event,
+            'X-WAConnect-Signature': signature
+          },
+          body: payloadString,
+          signal: AbortSignal.timeout(4000)
+        });
+        const responseText = await response.text();
+        const status = response.status;
+        const ok = response.ok;
+        const deliveredAt = new Date().toISOString();
         const latency = Date.now() - startTime;
-        wh.lastDeliveryStatus = status;
-        wh.lastDeliveryAt = new Date().toISOString();
-        db.updateWebhook(wh.id, { lastDeliveryStatus: status, lastDeliveryAt: wh.lastDeliveryAt });
 
+        db.updateWebhook(wh.id, {
+          lastDeliveryStatus: status,
+          lastDeliveryAt: deliveredAt,
+          failureCount: ok ? 0 : (wh.failureCount || 0) + 1
+        });
         db.addWebhookLog({
           webhookId: wh.id,
           url: wh.url,
@@ -1423,11 +1435,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           payload,
           response: responseText.slice(0, 150)
         });
+        results.push({ webhookId: wh.id, statusCode: status, ok, response: responseText.slice(0, 150) });
       } catch (err: any) {
-        wh.failureCount = (wh.failureCount || 0) + 1;
-        wh.lastDeliveryStatus = 500;
-        wh.lastDeliveryAt = new Date().toISOString();
-        db.updateWebhook(wh.id, { lastDeliveryStatus: 500, failureCount: wh.failureCount });
+        const deliveredAt = new Date().toISOString();
+        const failureCount = (wh.failureCount || 0) + 1;
+        db.updateWebhook(wh.id, { lastDeliveryStatus: 500, lastDeliveryAt: deliveredAt, failureCount });
         db.addWebhookLog({
           webhookId: wh.id,
           url: wh.url,
@@ -1437,8 +1449,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           payload,
           response: err.message || 'Connection timeout'
         });
+        results.push({ webhookId: wh.id, statusCode: 500, ok: false, response: err.message || 'Connection timeout' });
       }
     }
+
+    return results;
   }
 
   broadcast(event: string, data: any) {
