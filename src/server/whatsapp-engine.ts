@@ -575,12 +575,18 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             4: 'read',
             5: 'read'
           };
+          const statusByName: Record<string, ChatMessage['status']> = {
+            ERROR: 'failed',
+            PENDING: 'pending',
+            SERVER_ACK: 'sent',
+            DELIVERY_ACK: 'delivered',
+            READ: 'read',
+            PLAYED: 'read'
+          };
           const status = update.error
             ? 'failed'
-            : statusByCode[numericStatus] ||
-              (String(update.status).toUpperCase() === 'ERROR'
-                ? 'failed'
-                : String(update.status).toLowerCase() as ChatMessage['status']);
+            : statusByCode[numericStatus] || statusByName[String(update.status).toUpperCase()];
+          if (!status) continue;
           const saved = db.updateMessageStatusByProviderId(instanceId, key.id, status);
           if (saved) {
             this.broadcast('message.status', {
@@ -1185,21 +1191,25 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!session?.isConnected || !session.socket) {
       throw new Error('Instância Baileys não conectada');
     }
-    {
-      const jid = recipient.jid;
-      if (buttons.length > 0) {
-        await session.socket.sendMessage(jid, {
-          text: messageContent,
-          footer: interactiveData.footer,
-          buttons: buttons
-        } as any);
-      } else if (sections.length > 0) {
-        await session.socket.sendMessage(jid, {
-          text: messageContent,
-          footer: interactiveData.footer,
-          listMessage: { sections, buttonText: 'Ver opções', title: interactiveData.header || 'Menu' }
-        } as any);
-      }
+    const jid = recipient.jid;
+    let sentMessage: WAMessage | undefined;
+    if (buttons.length > 0) {
+      sentMessage = await session.socket.sendMessage(jid, {
+        text: messageContent,
+        footer: interactiveData.footer,
+        buttons: buttons
+      } as any);
+    } else if (sections.length > 0) {
+      sentMessage = await session.socket.sendMessage(jid, {
+        text: messageContent,
+        footer: interactiveData.footer,
+        listMessage: { sections, buttonText: 'Ver opções', title: interactiveData.header || 'Menu' }
+      } as any);
+    } else {
+      throw new Error('Mensagem interativa sem botões ou opções válidas');
+    }
+    if (!sentMessage?.key?.id) {
+      throw new Error('Baileys não retornou a chave da mensagem interativa');
     }
 
     const message = db.addMessage({
@@ -1210,6 +1220,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type: 'interactive',
       content: messageContent,
       status: 'sent',
+      providerMessageId: sentMessage.key.id,
+      providerJid: sentMessage.key.remoteJid || recipient.jid,
       interactiveData
     });
 
