@@ -196,7 +196,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
   getStatus(instanceId: string): InstanceStatus {
     const inst = db.getInstance(instanceId);
-    return inst ? inst.status : 'disconnected';
+    if (!inst) return 'disconnected';
+    if (inst.provider === 'baileys') {
+      const session = this.baileysSessions.get(instanceId);
+      if (session?.isConnected) return 'connected';
+      if (inst.status === 'connected') return 'reconnecting';
+    }
+    return inst.status;
   }
 
   async connect(instanceId: string): Promise<{ qrCode?: string; pairingCode?: string }> {
