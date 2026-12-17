@@ -293,6 +293,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         try {
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
           if (existingSession.qrTimeout) clearTimeout(existingSession.qrTimeout);
+          if (existingSession.pendingCredsSave) await existingSession.pendingCredsSave;
           // A technical socket replacement must never log the WhatsApp device out.
           existingSession.socket.end(new Error('Replacing obsolete Baileys socket'));
         } catch {}
@@ -926,6 +927,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       this.baileysSessions.delete(instanceId);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
+      if (session.pendingCredsSave) await session.pendingCredsSave;
       session.isConnected = false;
       session.socket.end(new Error('Baileys transport restart requested'));
     }
