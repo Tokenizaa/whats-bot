@@ -1466,7 +1466,14 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         currentMinutes <= endMinutes;
 
       if (!inBusinessHours) {
-        if (config.outOfOfficeMessage) {
+        const lastNotice = context.conversation.lastOutOfOfficeAt
+          ? new Date(context.conversation.lastOutOfOfficeAt)
+          : undefined;
+        const alreadyNotifiedToday = lastNotice &&
+          !Number.isNaN(lastNotice.getTime()) &&
+          dateKeyForChatbot(lastNotice) === dateKeyForChatbot(now);
+        if (config.outOfOfficeMessage && !alreadyNotifiedToday) {
+          db.updateConversation(context.conversation.id, { lastOutOfOfficeAt: now.toISOString() });
           void this.sendMessage(
             context.instanceId,
             context.contact.whatsappJid || context.contact.phone,
