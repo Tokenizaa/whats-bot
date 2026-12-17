@@ -592,6 +592,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.badSession && statusCode !== DisconnectReason.restartRequired;
 
           if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
+            // WhatsApp invalidated this auth state. Retire the dead socket before
+            // removing credentials so it cannot be reused by a later connect().
+            this.baileysSessions.delete(instanceId);
             // Sessão inválida, limpa credenciais e exige novo QR
             db.updateInstance(instanceId, {
               status: 'disconnected',
@@ -698,6 +701,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     } catch (err: any) {
       console.error(`[Baileys] Erro ao conectar ${instanceId}:`, err);
       if (!attemptRetired) {
+        const activeSession = this.baileysSessions.get(instanceId);
+        if (activeSession?.connectionAttemptId === connectionAttemptId) {
+          this.baileysSessions.delete(instanceId);
+          if (activeSession.qrTimeout) clearTimeout(activeSession.qrTimeout);
+          if (activeSession.reconnectTimeout) clearTimeout(activeSession.reconnectTimeout);
+          activeSession.socket.end();
+        }
         db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
         this.broadcast('instance.updated', { instanceId, status: 'error' });
       }
