@@ -969,7 +969,8 @@ class DatabaseService {
     const contact: Contact = {
       id: `cont-${Date.now().toString(36)}`,
       name: data.name,
-      phone: data.phone.replace(/\D/g, ''),
+      phone: data.phone.startsWith('LID:') || data.phone.includes('@') ? data.phone : data.phone.replace(/\D/g, ''),
+      whatsappJid: data.whatsappJid || (data.phone.includes('@') ? data.phone : undefined),
       email: data.email,
       company: data.company,
       avatar: data.avatar || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(data.name)}`,
@@ -1026,7 +1027,11 @@ class DatabaseService {
   }
 
   createOrGetConversation(instanceId: string, contact: Contact): Conversation {
-    let conv = this.data.conversations.find(c => c.contactPhone === contact.phone && c.instanceId === instanceId);
+    let conv = this.data.conversations.find(c =>
+      c.instanceId === instanceId && (
+        (contact.whatsappJid && c.whatsappJid === contact.whatsappJid) || c.contactPhone === contact.phone
+      )
+    );
     if (!conv) {
       const now = new Date();
       const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
@@ -1036,6 +1041,7 @@ class DatabaseService {
         contactId: contact.id,
         contactName: contact.name,
         contactPhone: contact.phone,
+        whatsappJid: contact.whatsappJid,
         contactAvatar: contact.avatar,
         unreadCount: 1,
         status: 'open',
