@@ -964,6 +964,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     const instance = db.getInstance(instanceId);
+    if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
+    if (instance.provider !== 'baileys') throw new Error('Provedor da instância não suportado');
     const rawConversation = db.createOrGetConversation(instanceId, contact);
     const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
@@ -987,15 +989,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}]`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
 
-    // Simulate progression for UI
-    setTimeout(() => {
-      message.status = 'delivered';
-      this.broadcast('message.status', { messageId: message.id, status: 'delivered', conversationId: conversation.id });
-    }, 800);
-    setTimeout(() => {
-      message.status = 'read';
-      this.broadcast('message.status', { messageId: message.id, status: 'read', conversationId: conversation.id });
-    }, 2200);
+    // Delivery/read are emitted only when WhatsApp reports real receipt updates.
 
     await this.dispatchWebhooks('message.sent', {
       instanceId,
@@ -1185,7 +1179,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     const session = this.baileysSessions.get(instanceId);
-    if (session?.isConnected && session.socket) {
+    if (!session?.isConnected || !session.socket) {
+      throw new Error('Instância Baileys não conectada');
+    }
+    {
       const jid = `${cleanPhone}@s.whatsapp.net`;
       if (buttons.length > 0) {
         await session.socket.sendMessage(jid, {
