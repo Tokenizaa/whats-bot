@@ -381,7 +381,11 @@ app.use('/api', requireAuth(), (req, res, next) => {
 
 // --- Instances (Baileys apenas) ---
 app.get('/api/instances', (req, res) => {
-  res.json(db.getInstances());
+  const instances = db.getInstances().map(instance => ({
+    ...instance,
+    status: whatsappEngine.getStatus(instance.id)
+  }));
+  res.json(instances);
 });
 
 app.post('/api/instances', requirePermission('instances', 'write'), (req, res) => {
@@ -408,7 +412,7 @@ app.post('/api/instances', requirePermission('instances', 'write'), (req, res) =
 app.get('/api/instances/:id', (req, res) => {
   const inst = db.getInstance(req.params.id);
   if (!inst) return res.status(404).json({ error: 'Instância não encontrada' });
-  res.json(inst);
+  res.json({ ...inst, status: whatsappEngine.getStatus(inst.id) });
 });
 
 app.delete('/api/instances/:id', requirePermission('instances', 'write'), (req, res) => {
@@ -955,7 +959,7 @@ app.get('/api/health', (req, res) => {
     },
     engine: {
       providers: ['baileys'],
-      activeSessions: db.getInstances().filter(i => i.status === 'connected').length
+      activeSessions: whatsappEngine.getActiveSessionCount()
     }
   });
 });
