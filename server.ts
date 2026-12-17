@@ -423,6 +423,9 @@ const startInstanceConnection = (instanceId: string, res: any) => {
   if (!db.getInstance(instanceId)) {
     return res.status(404).json({ error: 'Instância não encontrada' });
   }
+  if (whatsappEngine.getStatus(instanceId) === 'connected') {
+    return res.status(200).json({ instanceId, status: 'connected' });
+  }
   void whatsappEngine.connect(instanceId).catch((err: any) => {
     console.error(`[API] Baileys connection start failed for ${instanceId}:`, err);
   });
