@@ -86,10 +86,18 @@ function hashPassword(password: string): string {
 }
 
 function verifyPassword(password: string, hashedPassword: string): boolean {
-  const [iterations, saltHex, hashHex] = hashedPassword.split(':');
-  const salt = Buffer.from(saltHex, 'hex');
-  const hash = crypto.pbkdf2Sync(password, salt, parseInt(iterations), HASH_LENGTH, 'sha256');
-  return hash.toString('hex') === hashHex;
+  try {
+    const [iterationsRaw, saltHex, hashHex] = hashedPassword.split(':');
+    const iterations = Number(iterationsRaw);
+    if (!Number.isInteger(iterations) || iterations < 100000 || iterations > 1000000) return false;
+    const salt = Buffer.from(saltHex, 'hex');
+    const expectedHash = Buffer.from(hashHex, 'hex');
+    if (salt.length !== SALT_LENGTH || expectedHash.length !== HASH_LENGTH) return false;
+    const actualHash = crypto.pbkdf2Sync(password, salt, iterations, HASH_LENGTH, 'sha256');
+    return crypto.timingSafeEqual(actualHash, expectedHash);
+  } catch {
+    return false;
+  }
 }
 
 // Senha padrão DESATIVADA: o primeiro administrador deve definir sua própria senha no setup inicial.
