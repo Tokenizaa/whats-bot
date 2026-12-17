@@ -18,7 +18,7 @@ import {
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger';
 import Boom from '@hapi/boom';
 import { normalizeContactAddress, resolveIncomingIdentity } from './whatsapp-identity';
-import { validateWebhookUrl } from './webhook-security';
+import { validatePublicHttpUrl } from './webhook-security';
 import { db } from './db';
 import { aiService } from './ai-service';
 import {
@@ -1005,6 +1005,45 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     return message;
   }
 
+  private async loadOutboundMedia(mediaUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
+    const maxMediaBytes = 25 * 1024 * 1024;
+    let buffer: Buffer;
+    let mimeType = 'application/octet-stream';
+
+    if (mediaUrl.startsWith('data:')) {
+      const comma = mediaUrl.indexOf(',');
+      if (comma < 0) throw new Error('Data URL de mídia inválida');
+      const metadata = mediaUrl.slice(0, comma);
+      const base64Data = mediaUrl.slice(comma + 1);
+      if (!/^data:[^;,]+;base64$/i.test(metadata) || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64Data)) {
+        throw new Error('Formato de mídia base64 inválido');
+      }
+      if (Math.ceil(base64Data.length * 3 / 4) > maxMediaBytes) {
+        throw new Error('Arquivo excede o limite de 25 MB');
+      }
+      mimeType = metadata.slice(5, metadata.indexOf(';'));
+      buffer = Buffer.from(base64Data, 'base64');
+    } else {
+      const target = await validatePublicHttpUrl(mediaUrl);
+      const response = await fetch(target, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!response.ok) throw new Error(`Falha ao buscar mídia: HTTP ${response.status}`);
+      const declaredLength = Number(response.headers.get('content-length') || 0);
+      if (declaredLength > maxMediaBytes) throw new Error('Arquivo excede o limite de 25 MB');
+      mimeType = response.headers.get('content-type')?.split(';')[0] || mimeType;
+      const arrayBuffer = await response.arrayBuffer();
+      if (arrayBuffer.byteLength > maxMediaBytes) throw new Error('Arquivo excede o limite de 25 MB');
+      buffer = Buffer.from(arrayBuffer);
+    }
+
+    if (buffer.length === 0 || buffer.length > maxMediaBytes) {
+      throw new Error('Arquivo de mídia vazio ou acima do limite de 25 MB');
+    }
+    return { buffer, mimeType };
+  }
+
   private async sendBaileysMessage(
     instanceId: string,
     toPhone: string,
@@ -1029,11 +1068,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         case 'image':
           if (mediaUrl) {
-            const buffer = mediaUrl.startsWith('data:')
-              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
-              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
             sentMessage = await session.socket.sendMessage(jid, {
               image: buffer,
+              mimetype: mimeType,
               caption: content || '',
               fileName: fileName || 'image.jpg'
             });
@@ -1042,11 +1080,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         case 'video':
           if (mediaUrl) {
-            const buffer = mediaUrl.startsWith('data:')
-              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
-              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
             sentMessage = await session.socket.sendMessage(jid, {
               video: buffer,
+              mimetype: mimeType,
               caption: content || '',
               fileName: fileName || 'video.mp4',
               gifPlayback: false
@@ -1056,12 +1093,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         case 'audio':
           if (mediaUrl) {
-            const buffer = mediaUrl.startsWith('data:')
-              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
-              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
             sentMessage = await session.socket.sendMessage(jid, {
               audio: buffer,
-              mimetype: 'audio/ogg; codecs=opus',
+              mimetype: mimeType === 'application/octet-stream' ? 'audio/ogg; codecs=opus' : mimeType,
               fileName: fileName || 'audio.ogg'
             });
           }
@@ -1069,13 +1104,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         case 'document':
           if (mediaUrl) {
-            const buffer = mediaUrl.startsWith('data:')
-              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
-              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
             sentMessage = await session.socket.sendMessage(jid, {
               document: buffer,
-              fileName: fileName || 'document.pdf',
-              mimetype: 'application/pdf',
+              fileName: fileName || 'document',
+              mimetype: mimeType,
               caption: content || ''
             });
           }
@@ -1429,7 +1462,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const signature = crypto.createHmac('sha256', wh.secret || 'wac_secret').update(payloadString).digest('hex');
 
       try {
-        const target = await validateWebhookUrl(wh.url);
+        const target = await validatePublicHttpUrl(wh.url);
         const response = await fetch(target, {
           method: 'POST',
           redirect: 'manual',
