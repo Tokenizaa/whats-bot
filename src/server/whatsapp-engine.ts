@@ -107,7 +107,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
           if (session.socket) {
             // Process shutdown must preserve the paired device credentials.
-            session.socket.end();
+            session.socket.end(new Error(`Process shutdown: ${signal}`));
           }
         } catch (err) {
           console.warn(`[Baileys] Error during shutdown for ${instanceId}:`, err);
@@ -275,7 +275,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
           if (existingSession.qrTimeout) clearTimeout(existingSession.qrTimeout);
           // A technical socket replacement must never log the WhatsApp device out.
-          existingSession.socket.end();
+          existingSession.socket.end(new Error('Replacing obsolete Baileys socket'));
         } catch {}
         this.baileysSessions.delete(instanceId);
       }
@@ -526,7 +526,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       socket.ev.on('creds.update', (update) => {
         if (this.baileysSessions.get(instanceId) !== session) return;
-        void saveCreds(update).catch(err => {
+        void saveCreds().catch(err => {
           console.error(`[Baileys:${instanceId}] Failed to persist updated credentials:`, err);
           db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao persistir credenciais da sessão' });
           this.broadcast('instance.updated', { instanceId, status: 'error' });
@@ -585,7 +585,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         this.baileysSessions.delete(instanceId);
         session.isConnected = false;
         if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-        session.socket.end();
+        session.socket.end(timeoutError);
         qrResolve = undefined;
         db.updateInstance(instanceId, { status: 'error', failureReason: timeoutError.message });
         this.broadcast('instance.updated', { instanceId, status: 'error' });
@@ -606,7 +606,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           this.baileysSessions.delete(instanceId);
           if (activeSession.qrTimeout) clearTimeout(activeSession.qrTimeout);
           if (activeSession.reconnectTimeout) clearTimeout(activeSession.reconnectTimeout);
-          activeSession.socket.end();
+          activeSession.socket.end(new Error('Baileys connection attempt failed'));
         }
         db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
         this.broadcast('instance.updated', { instanceId, status: 'error' });
@@ -858,7 +858,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
       session.isConnected = false;
-      session.socket.end();
+      session.socket.end(new Error('Baileys transport restart requested'));
     }
     db.updateInstance(instanceId, { status: 'reconnecting', qrCode: undefined, pairingCode: undefined });
     this.broadcast('instance.updated', { instanceId, status: 'reconnecting' });
