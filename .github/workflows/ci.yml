@@ -20,6 +20,8 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci
+      - name: Unit tests
+        run: npm test
       - name: TypeScript validation
         run: npm run lint
       - name: Production frontend build
