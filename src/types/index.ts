@@ -71,6 +71,10 @@ export interface ChatMessage {
   fileName?: string;
   fileSize?: string;
   status: MessageStatus;
+  /** Actual message key returned by the WhatsApp socket. */
+  providerMessageId?: string;
+  /** Actual remote JID used by the provider (PN, LID, or group JID). */
+  providerJid?: string;
   timestamp: string;
   quotedMessageId?: string;
   // Meta Cloud API Rich Payloads
