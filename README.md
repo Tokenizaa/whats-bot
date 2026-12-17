@@ -78,6 +78,6 @@ A aprovação desses passos não substitui homologação real do pareamento, rec
 
 - Homologação de conexão e restauração de sessão em Render ainda precisa de logs/runtime reais.
 - Conversas de grupo ainda não são suportadas.
-- API keys são geradas na interface, mas o middleware atual autentica sessões JWT; a autenticação por API key ainda precisa ser implementada antes de prometer uso pelo SDK.
+- Emissão e autenticação por API key estão desabilitadas até a implementação completa; integrações devem usar um JWT de sessão.
 - A fila de campanhas ainda precisa de persistência, idempotência e retomada após reinício.
 - O mecanismo de automações deve ser alinhado às ações realmente implementadas.
