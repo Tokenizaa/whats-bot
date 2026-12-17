@@ -644,7 +644,7 @@ app.get('/api/conversations/:id', (req, res) => {
   res.json(conv);
 });
 
-app.post('/api/conversations/:id/assign', (req, res) => {
+app.post('/api/conversations/:id/assign', requirePermission('contacts', 'write'), (req, res) => {
   const { agentId, agentName } = req.body;
   const updated = db.updateConversation(req.params.id, {
     assignedAgentId: agentId,
@@ -655,7 +655,7 @@ app.post('/api/conversations/:id/assign', (req, res) => {
   res.json(updated);
 });
 
-app.post('/api/conversations/:id/status', (req, res) => {
+app.post('/api/conversations/:id/status', requirePermission('contacts', 'write'), (req, res) => {
   const { status } = req.body;
   const updated = db.updateConversation(req.params.id, { status });
   if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
@@ -663,14 +663,14 @@ app.post('/api/conversations/:id/status', (req, res) => {
   res.json(updated);
 });
 
-app.post('/api/conversations/:id/read', (req, res) => {
+app.post('/api/conversations/:id/read', requirePermission('contacts', 'write'), (req, res) => {
   const updated = db.updateConversation(req.params.id, { unreadCount: 0 });
   if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
   whatsappEngine.broadcast('conversation.updated', updated);
   res.json(updated);
 });
 
-app.post('/api/conversations/:id/favorite', (req, res) => {
+app.post('/api/conversations/:id/favorite', requirePermission('contacts', 'write'), (req, res) => {
   const conv = db.getConversation(req.params.id);
   if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
   const updated = db.updateConversation(req.params.id, { isFavorite: !conv.isFavorite });
@@ -678,7 +678,7 @@ app.post('/api/conversations/:id/favorite', (req, res) => {
   res.json(updated);
 });
 
-app.post('/api/conversations/:id/archive', (req, res) => {
+app.post('/api/conversations/:id/archive', requirePermission('contacts', 'write'), (req, res) => {
   const conv = db.getConversation(req.params.id);
   if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
   const updated = db.updateConversation(req.params.id, { isArchived: !conv.isArchived });
