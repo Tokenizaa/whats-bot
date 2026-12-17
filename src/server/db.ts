@@ -1588,8 +1588,17 @@ class DatabaseService {
   // --- Analytics ---
   getAnalyticsSummary(): AnalyticsSummary {
     const now = new Date();
-    const dateKey = (date: Date) =>
-      `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    const analyticsTimezone = 'America/Sao_Paulo';
+    const dateKey = (date: Date) => {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: analyticsTimezone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(date);
+      const part = (type: string) => parts.find(item => item.type === type)?.value || '';
+      return `${part('year')}-${part('month')}-${part('day')}`;
+    };
     const todayKey = dateKey(now);
 
     const validMessages = this.data.messages.filter(message => {
@@ -1645,12 +1654,20 @@ class DatabaseService {
         avgResponseMin: null
       }));
 
+    const localDateParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: analyticsTimezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(now);
+    const localPart = (type: string) => Number(localDateParts.find(item => item.type === type)?.value);
+    const localNoonUtc = Date.UTC(localPart('year'), localPart('month') - 1, localPart('day'), 12);
     const dayBuckets = Array.from({ length: 7 }, (_, index) => {
-      const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (6 - index));
+      const day = new Date(localNoonUtc - (6 - index) * 24 * 60 * 60 * 1000);
       const key = dateKey(day);
       return {
         key,
-        date: day.toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', ''),
+        date: new Intl.DateTimeFormat('pt-BR', { timeZone: analyticsTimezone, weekday: 'short' }).format(day).replace('.', ''),
         sent: 0,
         received: 0
       };
