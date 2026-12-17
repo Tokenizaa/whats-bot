@@ -243,7 +243,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     // Gera identificador único desta tentativa de conexão.
-    const connectionAttemptId = `${instanceId}-${Date.now()}`;
+    const connectionAttemptId = `${instanceId}-${crypto.randomUUID()}`;
 
     // Cria a promise que será resolvida quando o QR chegar, a conexão abrir, ou houver timeout
     let qrResolve: ((value: { qrCode?: string; pairingCode?: string }) => void) | undefined;
