@@ -1029,7 +1029,9 @@ class DatabaseService {
   createOrGetConversation(instanceId: string, contact: Contact): Conversation {
     let conv = this.data.conversations.find(c =>
       c.instanceId === instanceId && (
-        (contact.whatsappJid && c.whatsappJid === contact.whatsappJid) || c.contactPhone === contact.phone
+        c.contactId === contact.id ||
+        (contact.whatsappJid && c.whatsappJid === contact.whatsappJid) ||
+        c.contactPhone === contact.phone
       )
     );
     if (!conv) {
