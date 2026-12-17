@@ -95,6 +95,8 @@ export interface Contact {
   id: string;
   name: string;
   phone: string;
+  /** Original WhatsApp JID (PN or LID); never infer one from the other. */
+  whatsappJid?: string;
   email?: string;
   company?: string;
   avatar?: string;
@@ -115,6 +117,8 @@ export interface Conversation {
   contactId: string;
   contactName: string;
   contactPhone: string;
+  /** Original WhatsApp chat JID used for replies (may be @lid). */
+  whatsappJid?: string;
   contactAvatar?: string;
   lastMessage?: string;
   lastMessageTimestamp?: string;
