@@ -1,6 +1,5 @@
 import fs from 'fs';
 import path from 'path';
-import { createRequire } from 'module';
 import QRCode from 'qrcode';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
@@ -279,14 +278,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         this.baileysSessions.delete(instanceId);
       }
 
-      // Usa a versão padrão do Baileys. Não consulta versão remota a cada conexão
-      // para evitar dependência de rede e incompatibilidade com versões futuras.
-      const require = createRequire(import.meta.url);
-      const baileysPkg = require('@whiskeysockets/baileys/package.json');
-      const version = baileysPkg.version
-        ? baileysPkg.version.split('.').map(Number)
-        : [7, 2, 2];
-      console.log(`[Baileys:${instanceId}] Usando versão do Baileys: ${version.join('.')}`);
+      // Do not pass the Baileys package version as the WhatsApp Web protocol version.
+      // Omitting this option makes v7 use its bundled, compatible WA Web default.
+      console.log(`[Baileys:${instanceId}] Usando versão WhatsApp Web padrão embutida na Baileys 7`);
 
       // Load auth state from file system (preserva credenciais de sessões já pareadas)
       const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
@@ -317,7 +311,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const baileysLogger = createLogger() as ILogger;
 
       const socket = makeWASocket({
-        version,
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, {
