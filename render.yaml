@@ -3,22 +3,22 @@ services:
     name: whats-bot
     runtime: node
     plan: free
-    region: oregon  # or frankfurt, singapore
+    region: oregon
     buildCommand: npm ci --include=dev && npm run lint && npm run build
     startCommand: npm run start
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
-    - key: NODE_VERSION
-      value: 22.13.0
+      - key: NODE_VERSION
+        value: 22.13.0
       - key: NODE_ENV
         value: production
       - key: PORT
         value: "10000"
-      # Optional: Set custom SQLite storage directory (Render persistent disk mount path)
       - key: SQLITE_STORAGE_DIR
         value: /var/data/waconnect
-    # Persistent disk for SQLite + Baileys sessions
+    # Persistent disk is required for SQLite and Baileys auth files.
+    # Render Free services do not support persistent disks; a paid plan is required.
     disk:
       name: waconnect-data
       mountPath: /var/data
