@@ -416,22 +416,21 @@ app.delete('/api/instances/:id', requirePermission('instances', 'write'), (req, 
   res.json({ message: 'Instância removida com sucesso' });
 });
 
-app.get('/api/instances/:id/qrcode', async (req, res) => {
-  try {
-    const result = await whatsappEngine.connect(req.params.id);
-    res.json(result);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
+// Connection is asynchronous: start the Baileys socket and return immediately.
+// QR/open/error state is delivered through the existing SSE event stream.
+const startInstanceConnection = (instanceId: string, res: any) => {
+  void whatsappEngine.connect(instanceId).catch((err: any) => {
+    console.error(`[API] Baileys connection start failed for ${instanceId}:`, err);
+  });
+  return res.status(202).json({ instanceId, status: 'connecting' });
+};
+
+app.get('/api/instances/:id/qrcode', (req, res) => {
+  startInstanceConnection(req.params.id, res);
 });
 
-app.post('/api/instances/:id/connect', async (req, res) => {
-  try {
-    const result = await whatsappEngine.connect(req.params.id);
-    res.json(result);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
+app.post('/api/instances/:id/connect', (req, res) => {
+  startInstanceConnection(req.params.id, res);
 });
 
 app.post('/api/instances/:id/confirm-pairing', async (req, res) => {
