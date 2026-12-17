@@ -931,6 +931,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     mediaUrl?: string,
     fileName?: string
   ): Promise<ChatMessage> {
+    const instance = db.getInstance(instanceId);
+    if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
+    if (instance.provider !== 'baileys') throw new Error('Provedor da instância não suportado');
+    const activeSession = this.baileysSessions.get(instanceId);
+    if (!activeSession?.isConnected) throw new Error('Instância Baileys não conectada');
+
     const recipient = normalizeContactAddress(toPhone);
     const cleanPhone = recipient.phone;
     let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
@@ -946,9 +952,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
     }
 
-    const instance = db.getInstance(instanceId);
-    if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
-    if (instance.provider !== 'baileys') throw new Error('Provedor da instância não suportado');
     const rawConversation = db.createOrGetConversation(instanceId, contact);
     const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
@@ -1089,6 +1092,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   async sendProduct(instanceId: string, toPhone: string, productId: string): Promise<ChatMessage> {
     const product = db.getProduct(productId);
     if (!product) throw new Error('Produto não encontrado no catálogo');
+    const instance = db.getInstance(instanceId);
+    if (!instance || instance.provider !== 'baileys') throw new Error('Instância Baileys não encontrada');
+    if (!this.baileysSessions.get(instanceId)?.isConnected) throw new Error('Instância Baileys não conectada');
 
     const recipient = normalizeContactAddress(toPhone);
     const cleanPhone = recipient.phone;
@@ -1138,6 +1144,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
   async sendInteractive(instanceId: string, toPhone: string, interactiveData: ChatMessage['interactiveData']): Promise<ChatMessage> {
     if (!interactiveData) throw new Error('Dados interativos inválidos');
+    const instance = db.getInstance(instanceId);
+    if (!instance || instance.provider !== 'baileys') throw new Error('Instância Baileys não encontrada');
+    if (!this.baileysSessions.get(instanceId)?.isConnected) throw new Error('Instância Baileys não conectada');
 
     const recipient = normalizeContactAddress(toPhone);
     const cleanPhone = recipient.phone;
