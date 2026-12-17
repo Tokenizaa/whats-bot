@@ -55,6 +55,7 @@ interface BaileysSession {
   lastActivity: Date;
   reconnectTimeout?: NodeJS.Timeout;
   qrTimeout?: NodeJS.Timeout;
+  pendingCredsSave?: Promise<void>;
   // Identificador da tentativa de conexão ativa. Usado para detectar
   // se a sessão ainda é a tentativa válida antes de resolver o QR.
   connectionAttemptId: string;
@@ -108,6 +109,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (session.socket) {
             // Process shutdown must preserve the paired device credentials.
             session.socket.end(new Error(`Process shutdown: ${signal}`));
+          }
+          if (session.pendingCredsSave) {
+            await session.pendingCredsSave;
           }
         } catch (err) {
           console.warn(`[Baileys] Error during shutdown for ${instanceId}:`, err);
@@ -534,13 +538,16 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         }
       });
 
-      socket.ev.on('creds.update', (update) => {
+      socket.ev.on('creds.update', () => {
         if (this.baileysSessions.get(instanceId) !== session) return;
-        void saveCreds().catch(err => {
-          console.error(`[Baileys:${instanceId}] Failed to persist updated credentials:`, err);
-          db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao persistir credenciais da sessão' });
-          this.broadcast('instance.updated', { instanceId, status: 'error' });
-        });
+        // Serialize auth writes so rapid credential updates cannot race each other.
+        session.pendingCredsSave = (session.pendingCredsSave || Promise.resolve())
+          .then(() => saveCreds())
+          .catch(err => {
+            console.error(`[Baileys:${instanceId}] Failed to persist updated credentials:`, err);
+            db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao persistir credenciais da sessão' });
+            this.broadcast('instance.updated', { instanceId, status: 'error' });
+          });
       });
 
       // Handle incoming messages
