@@ -489,6 +489,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             // Limpa a sessão antiga do Map para forçar criação de novo socket
             this.baileysSessions.delete(instanceId);
             this.connectionCancels.get(instanceId)?.(new Error('Baileys restartRequired'));
+            if (session.pendingCredsSave) await session.pendingCredsSave;
 
             // Remove a promise em andamento para permitir nova tentativa
             this.connectingPromises.delete(instanceId);
