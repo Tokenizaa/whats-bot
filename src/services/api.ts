@@ -160,7 +160,7 @@ export const api = {
     });
   },
 
-  async connectInstance(id: string): Promise<{ instanceId: string; status: 'connecting' }> {
+  async connectInstance(id: string): Promise<{ instanceId: string; status: 'connecting' | 'connected' }> {
     return apiFetch(`/api/instances/${id}/connect`, { method: 'POST' });
   },
 
