@@ -1113,8 +1113,14 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     const jid = normalizeContactAddress(toPhone).jid;
     let sentMessage: WAMessage | undefined;
+    const assertCurrentSession = () => {
+      if (this.baileysSessions.get(instanceId) !== session || !this.isSessionReady(session)) {
+        throw new Error('A conexão WhatsApp foi interrompida antes do envio');
+      }
+    };
 
     try {
+      assertCurrentSession();
       switch (type) {
         case 'text':
           sentMessage = await session.socket.sendMessage(jid, { text: content }, { quoted: undefined });
@@ -1123,6 +1129,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         case 'image':
           if (mediaUrl) {
             const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
+            assertCurrentSession();
             sentMessage = await session.socket.sendMessage(jid, {
               image: buffer,
               mimetype: mimeType,
@@ -1135,6 +1142,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         case 'video':
           if (mediaUrl) {
             const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
+            assertCurrentSession();
             sentMessage = await session.socket.sendMessage(jid, {
               video: buffer,
               mimetype: mimeType,
@@ -1148,6 +1156,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         case 'audio':
           if (mediaUrl) {
             const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
+            assertCurrentSession();
             sentMessage = await session.socket.sendMessage(jid, {
               audio: buffer,
               mimetype: mimeType === 'application/octet-stream' ? 'audio/ogg; codecs=opus' : mimeType,
@@ -1159,6 +1168,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         case 'document':
           if (mediaUrl) {
             const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
+            assertCurrentSession();
             sentMessage = await session.socket.sendMessage(jid, {
               document: buffer,
               fileName: fileName || 'document',
@@ -1295,8 +1305,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     const session = this.baileysSessions.get(instanceId);
-    if (!session?.isConnected || !session.socket) {
-      throw new Error('Instância Baileys não conectada');
+    if (!this.isSessionReady(session)) {
+      throw new Error('Instância Baileys não conectada ou socket não está aberto');
     }
     const jid = recipient.jid;
     let sentMessage: WAMessage | undefined;
