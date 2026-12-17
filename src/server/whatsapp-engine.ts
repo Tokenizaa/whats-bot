@@ -550,8 +550,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             this.baileysSessions.delete(instanceId);
             session.isConnected = false;
             session.socket.end(new Error('Baileys credentials could not be persisted'));
-            db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao persistir credenciais da sessão' });
-            this.broadcast('instance.updated', { instanceId, status: 'error' });
+            try {
+              db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao persistir credenciais da sessão' });
+              this.broadcast('instance.updated', { instanceId, status: 'error' });
+            } catch (stateError) {
+              console.error(`[Baileys:${instanceId}] Could not persist credential failure state:`, stateError);
+            }
           });
       });
 
