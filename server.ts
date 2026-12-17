@@ -913,11 +913,10 @@ app.get('/api/apikeys', requirePermission('apikeys', 'read'), (req, res) => {
   res.json(db.getApiKeys());
 });
 
-app.post('/api/apikeys', requirePermission('apikeys', 'write'), (req, res) => {
-  const { name, permissions } = req.body;
-  if (!name) return res.status(400).json({ error: 'Nome da chave é obrigatório' });
-  const result = db.createApiKey(name, permissions || ['*']);
-  res.status(201).json(result);
+app.post('/api/apikeys', requirePermission('apikeys', 'write'), (_req, res) => {
+  res.status(501).json({
+    error: 'Autenticação por API key ainda não está implementada. Use um JWT de sessão obtido em /api/auth/login.'
+  });
 });
 
 app.delete('/api/apikeys/:id', requirePermission('apikeys', 'write'), (req, res) => {
