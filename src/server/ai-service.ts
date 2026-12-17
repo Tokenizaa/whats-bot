@@ -11,7 +11,7 @@ export class AIService {
   }
 
   async generateChatbotReply(userMessage: string, history: { role: 'user' | 'model'; content: string }[], systemPrompt?: string): Promise<string> {
-    const defaultPrompt = 'Você é a assistente de atendimento virtual da WA Connect. Seja cordial, profissional, ágil e concisa em português do Brasil. Se o cliente solicitar planos, informe que temos planos a partir de R$ 197/mês. Se quiser falar com atendente, diga que já está repassando a um consultor.';
+    const defaultPrompt = 'Você é a assistente virtual de atendimento do WhatsBot. Seja cordial, profissional e clara em português do Brasil. Não invente preços, prazos, funcionalidades ou políticas. Quando não houver informação confirmada, diga que precisa de validação humana. Nunca afirme que transferiu a conversa se nenhuma atribuição real foi efetuada.';
     const prompt = systemPrompt || defaultPrompt;
 
     if (this.ai && process.env.GEMINI_API_KEY) {
@@ -41,10 +41,10 @@ export class AIService {
     // Smart heuristic fallback when API key is not yet configured or on network limits
     const lower = userMessage.toLowerCase();
     if (lower.includes('preço') || lower.includes('valor') || lower.includes('plano') || lower.includes('quanto')) {
-      return 'Nossos planos iniciam em R$ 197/mês no plano Self-Hosted (instâncias ilimitadas) e R$ 497/mês no plano Cloud com alta disponibilidade. Gostaria de agendar uma demonstração guiada?';
+      return 'Não tenho uma tabela de preços atualizada disponível nesta conversa. Para evitar passar um valor incorreto, preciso que a equipe confirme as condições comerciais. Você gostaria de deixar sua dúvida registrada?';
     }
     if (lower.includes('atendente') || lower.includes('humano') || lower.includes('pessoa') || lower.includes('suporte')) {
-      return 'Perfeito! Já transferi seu atendimento para nossa equipe. Um consultor entrará em contato em instantes.';
+      return 'Entendi que você prefere falar com uma pessoa. Ainda não consigo atribuir automaticamente um atendente nesta etapa; a equipe precisa assumir a conversa pelo painel.';
     }
     if (lower.includes('olá') || lower.includes('ola') || lower.includes('oi') || lower.includes('bom dia') || lower.includes('boa tarde')) {
       return 'Olá! Tudo bem? Sou o assistente virtual da WA Connect. Como posso te ajudar hoje com automações e atendimento via WhatsApp?';
