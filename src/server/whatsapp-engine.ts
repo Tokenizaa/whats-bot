@@ -716,7 +716,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           source: 'WhatsApp Inbound'
         });
         await this.dispatchWebhooks('contact.created', { contact });
-      } else if (!contact.whatsappJid) {
+      } else if (contact.whatsappJid !== fromJid) {
+        // Prefer the exact JID from the latest inbound message for the reply path.
         contact = db.updateContact(contact.id, { whatsappJid: fromJid }) || contact;
       }
 
