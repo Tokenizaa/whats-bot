@@ -1107,7 +1107,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     fileName?: string
   ) {
     const session = this.baileysSessions.get(instanceId);
-    if (!this.isSessionReady(session)) {
+    if (!session || !this.isSessionReady(session)) {
       throw new Error('Instância Baileys não conectada ou socket não está aberto');
     }
 
@@ -1305,7 +1305,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
 
     const session = this.baileysSessions.get(instanceId);
-    if (!this.isSessionReady(session)) {
+    if (!session || !this.isSessionReady(session)) {
       throw new Error('Instância Baileys não conectada ou socket não está aberto');
     }
     const jid = recipient.jid;
