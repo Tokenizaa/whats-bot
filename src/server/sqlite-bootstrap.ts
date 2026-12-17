@@ -458,6 +458,13 @@ export function resolvePersistentStorageDir(preferredDir: string, env: PlatformD
   const envOverride = process.env.SQLITE_STORAGE_DIR || process.env.WACONNECT_DATA_DIR;
   if (envOverride && envOverride.trim()) {
     const resolved = path.resolve(envOverride.trim());
+
+    // Render Free has no persistent disks. Refuse to silently create this
+    // directory on the ephemeral root filesystem when the declared mount is absent.
+    if (process.env.RENDER && resolved.startsWith('/var/data/') && !fs.existsSync('/var/data')) {
+      throw new Error('Persistent disk is not mounted at /var/data. Refusing to start with ephemeral SQLite and Baileys credentials.');
+    }
+
     fs.mkdirSync(resolved, { recursive: true });
     return resolved;
   }
