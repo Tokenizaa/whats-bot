@@ -110,7 +110,7 @@ export class WhatsAppClient {
 
   const expressExample = `// Exemplo de integração em backend Node.js / Express
 import express from 'express';
-import { WhatsAppClient } from '@waconnect/sdk';
+// Reutilize a classe WhatsAppClient apresentada no exemplo anterior.
 
 const app = express();
 app.use(express.json());
@@ -148,7 +148,7 @@ app.listen(4000, () => console.log('Servidor rodando na porta 4000'));
 
   const nextjsExample = `// Exemplo no Next.js (App Router: app/api/contato/route.ts)
 import { NextResponse } from 'next/server';
-import { WhatsAppClient } from '@waconnect/sdk';
+// Reutilize a classe WhatsAppClient apresentada no exemplo anterior.
 
 const whatsapp = new WhatsAppClient({
   baseUrl: process.env.WA_CONNECT_URL!,
@@ -227,7 +227,7 @@ export async function POST(req: Request) {
             <div>
               <h2 className="text-sm font-bold text-white flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-emerald-400" />
-                <span>Pacote TypeScript / JavaScript: @waconnect/sdk</span>
+                <span>Cliente HTTP TypeScript / JavaScript (exemplo)</span>
               </h2>
               <p className="text-xs text-gray-400">Exemplo para copiar e adaptar; este repositório não publica um pacote npm.</p>
             </div>
