@@ -75,6 +75,8 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
       await api.connectInstance(inst.id);
     } catch (err) {
       console.error('Error starting Baileys connection:', err);
+    } finally {
+      // The API only acknowledges startup. QR/open/error arrive through SSE.
       setIsLoadingQr(false);
     }
   };
