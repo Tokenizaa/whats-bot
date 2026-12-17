@@ -660,7 +660,7 @@ class DatabaseService {
           pipelines: [INITIAL_PIPELINE],
           leads: [],
           automations: [],
-          chatbot: INITIAL_CHATBOT,
+          chatbot: { ...INITIAL_CHATBOT, enabled: false, aiEnabled: false },
           webhooks: [],
           webhookLogs: [],
           users: [],
