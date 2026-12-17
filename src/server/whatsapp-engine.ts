@@ -64,6 +64,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   private baileysSessions: Map<string, BaileysSession> = new Map();
   private connectingPromises: Map<string, Promise<{ qrCode?: string; pairingCode?: string }>> = new Map();
   private connectionCancels: Map<string, (reason: Error) => void> = new Map();
+  private pendingReceiptStatuses: Map<string, ChatMessage['status']> = new Map();
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
@@ -181,6 +182,15 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     } catch (err) {
       console.error('[Baileys] Erro ao restaurar sessões:', err);
     }
+  }
+
+  private applyPendingReceipt(message: ChatMessage): ChatMessage {
+    if (!message.providerMessageId) return message;
+    const key = `${message.instanceId}:${message.providerMessageId}`;
+    const pendingStatus = this.pendingReceiptStatuses.get(key);
+    if (!pendingStatus) return message;
+    this.pendingReceiptStatuses.delete(key);
+    return db.updateMessageStatusByProviderId(message.instanceId, message.providerMessageId, pendingStatus) || message;
   }
 
   getStatus(instanceId: string): InstanceStatus {
@@ -539,7 +549,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       socket.ev.on('messages.update', async (updates: Array<{ key: proto.IMessageKey; update: Partial<proto.IWebMessageInfo> }>) => {
         if (this.baileysSessions.get(instanceId) !== session) return;
         for (const { key, update } of updates) {
-          if (!key.id || (update.status === undefined && !update.messageStubType)) continue;
+          if (!key.id || !key.fromMe || (update.status === undefined && !update.messageStubType)) continue;
 
           // Baileys WebMessageInfo.Status: ERROR=0, PENDING=1,
           // SERVER_ACK=2, DELIVERY_ACK=3, READ=4, PLAYED=5.
@@ -572,6 +582,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
                 conversationId: saved.conversationId,
                 status
               });
+            } else {
+              const pendingKey = `${instanceId}:${key.id}`;
+              this.pendingReceiptStatuses.set(pendingKey, status);
+              if (this.pendingReceiptStatuses.size > 500) {
+                const oldestKey = this.pendingReceiptStatuses.keys().next().value;
+                if (oldestKey) this.pendingReceiptStatuses.delete(oldestKey);
+              }
             }
           } catch (err) {
             console.error(`[Baileys:${instanceId}] Failed to persist receipt for ${key.id}:`, err);
@@ -937,7 +954,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     // Envio via Baileys (único provedor)
     const sentMessage = await this.sendBaileysMessage(instanceId, recipient.jid, content, type, mediaUrl, fileName);
 
-    const message = db.addMessage({
+    const message = this.applyPendingReceipt(db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: true,
@@ -949,7 +966,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       status: 'sent',
       providerMessageId: sentMessage.key.id!,
       providerJid: sentMessage.key.remoteJid || recipient.jid
-    });
+    }));
 
     db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}]`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
@@ -1093,7 +1110,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       ? await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'image', product.imageUrl, `${product.sku}.jpg`)
       : await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'text');
 
-    const message = db.addMessage({
+    const message = this.applyPendingReceipt(db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: true,
@@ -1111,7 +1128,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         imageUrl: product.imageUrl,
         description: product.description
       }
-    });
+    }));
 
     db.addLog('info', 'baileys', `Produto "${product.title}" enviado para ${cleanPhone}`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
@@ -1184,7 +1201,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       throw new Error('Baileys não retornou a chave da mensagem interativa');
     }
 
-    const message = db.addMessage({
+    const message = this.applyPendingReceipt(db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: true,
@@ -1195,7 +1212,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       providerMessageId: sentMessage.key.id!,
       providerJid: sentMessage.key.remoteJid || recipient.jid,
       interactiveData
-    });
+    }));
 
     db.addLog('info', 'baileys', `Interativo (${interactiveData.type}) enviado para ${cleanPhone}`);
     this.broadcast('message.created', { message, conversationId: conversation.id });
