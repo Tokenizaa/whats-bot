@@ -1483,7 +1483,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     for (const wh of webhooks) {
       const startTime = Date.now();
       const payloadString = JSON.stringify({ event, timestamp: new Date().toISOString(), data: payload });
-      const signature = crypto.createHmac('sha256', wh.secret || 'wac_secret').update(payloadString).digest('hex');
+      const signingSecret = wh.secret || `whsec_${crypto.randomBytes(32).toString('hex')}`;
+      if (!wh.secret) db.updateWebhook(wh.id, { secret: signingSecret });
+      const signature = crypto.createHmac('sha256', signingSecret).update(payloadString).digest('hex');
 
       try {
         const target = await validatePublicHttpUrl(wh.url);
