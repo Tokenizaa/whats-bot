@@ -482,7 +482,11 @@ app.post('/api/messages/send', requirePermission('contacts', 'write'), async (re
     const msg = await whatsappEngine.sendMessage(instanceId, to, messageContent || '', type || 'text', mediaUrl, fileName);
     res.status(201).json(msg);
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    const notConnected = String(err.message || '').includes('não conectada') || String(err.message || '').includes('socket não está aberto');
+    res.status(notConnected ? 409 : 400).json({
+      error: err.message,
+      code: notConnected ? 'WHATSAPP_INSTANCE_NOT_CONNECTED' : 'MESSAGE_SEND_FAILED'
+    });
   }
 });
 
