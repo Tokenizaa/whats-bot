@@ -54,12 +54,8 @@ interface BaileysSession {
   phone?: string;
   retryCount: number;
   lastActivity: Date;
-  pingInterval?: NodeJS.Timeout;
   reconnectTimeout?: NodeJS.Timeout;
   qrTimeout?: NodeJS.Timeout;
-  lastPongReceived: Date;
-  connectionHealthy: boolean;
-  consecutiveFailures: number;
   // Identificador da tentativa de conexão ativa. Usado para detectar
   // se a sessão ainda é a tentativa válida antes de resolver o QR.
   connectionAttemptId: string;
@@ -72,9 +68,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
-  private readonly PING_INTERVAL_MS = 25000; // 25 seconds
-  private readonly PONG_TIMEOUT_MS = 10000; // 10 seconds to receive pong
-  private readonly HEALTH_CHECK_INTERVAL_MS = 30000; // 30 seconds
   private isShuttingDown = false;
 
   constructor() {
@@ -109,7 +102,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       for (const [instanceId, session] of this.baileysSessions.entries()) {
         this.baileysSessions.delete(instanceId);
         try {
-          if (session.pingInterval) clearInterval(session.pingInterval);
           if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
           if (session.socket) {
@@ -129,52 +121,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     process.on('SIGINT', () => shutdown('SIGINT'));
   }
 
-  private startHealthMonitor() {
-    setInterval(() => {
-      if (this.isShuttingDown) return;
-
-      for (const [instanceId, session] of this.baileysSessions.entries()) {
-        if (!session.isConnected || !session.socket) continue;
-
-        const timeSinceLastPong = Date.now() - session.lastPongReceived.getTime();
-
-        // If we haven't received a pong in time, mark as unhealthy
-        if (timeSinceLastPong > this.PONG_TIMEOUT_MS * 2) {
-          if (session.connectionHealthy) {
-            console.warn(`[Baileys:${instanceId}] Connection unhealthy - no pong received for ${timeSinceLastPong}ms`);
-            session.connectionHealthy = false;
-          }
-
-          // If too many consecutive failures, force reconnect
-          if (session.consecutiveFailures >= 3) {
-            console.error(`[Baileys:${instanceId}] Too many consecutive failures, forcing reconnect...`);
-            this.forceReconnect(instanceId);
-          }
-        }
-      }
-    }, this.HEALTH_CHECK_INTERVAL_MS);
-  }
-
-  private async forceReconnect(instanceId: string) {
-    const session = this.baileysSessions.get(instanceId);
-    if (!session) return;
-
-    // Clear existing timers
-    if (session.pingInterval) clearInterval(session.pingInterval);
-    if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-
-    // Disconnect socket
-    try {
-      await session.socket?.logout?.();
-    } catch {}
-
-    session.isConnected = false;
-    session.connectionHealthy = false;
-
-    // Trigger reconnection logic
-    this.handleReconnection(instanceId);
-  }
-
   private calculateRetryDelay(retryCount: number): number {
     // Exponential backoff with jitter: base * 2^retry + random(0, 1000)
     const delay = Math.min(
@@ -182,56 +128,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       this.MAX_RETRY_DELAY_MS
     );
     return delay + Math.floor(Math.random() * 1000);
-  }
-
-  private startPingInterval(instanceId: string) {
-    const session = this.baileysSessions.get(instanceId);
-    if (!session || !session.socket) return;
-
-    // Clear any existing ping interval
-    if (session.pingInterval) clearInterval(session.pingInterval);
-
-    session.lastPongReceived = new Date();
-    session.connectionHealthy = true;
-    session.consecutiveFailures = 0;
-
-    session.pingInterval = setInterval(async () => {
-      if (this.isShuttingDown || !session.isConnected || !session.socket) {
-        if (session.pingInterval) clearInterval(session.pingInterval);
-        return;
-      }
-
-      try {
-        // Send a ping using Baileys' built-in mechanism
-        await session.socket.query({
-          tag: 'iq',
-          attrs: {
-            to: session.socket.user?.id || 's.whatsapp.net',
-            type: 'get',
-            id: `ping_${Date.now()}`,
-            xmlns: 'w:p'
-          },
-          content: [{ tag: 'ping', attrs: {} }]
-        });
-
-        // Query succeeded = pong received
-        session.lastPongReceived = new Date();
-        session.consecutiveFailures = 0;
-        session.connectionHealthy = true;
-      } catch (err) {
-        session.consecutiveFailures++;
-        console.warn(`[Baileys:${instanceId}] Ping failed (${session.consecutiveFailures}/3):`, err instanceof Error ? err.message : err);
-
-        if (session.consecutiveFailures >= 3) {
-          console.error(`[Baileys:${instanceId}] Connection lost after ping failures, triggering reconnect...`);
-          clearInterval(session.pingInterval!);
-          this.handleReconnection(instanceId);
-        }
-      }
-    }, this.PING_INTERVAL_MS);
-
-    // Don't prevent process exit
-    session.pingInterval.unref?.();
   }
 
   private handleReconnection(instanceId: string) {
@@ -365,7 +261,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         console.log(`[Baileys:${instanceId}] Descartando sessão antiga antes de nova tentativa`);
         this.baileysSessions.delete(instanceId);
         try {
-          if (existingSession.pingInterval) clearInterval(existingSession.pingInterval);
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
           if (existingSession.qrTimeout) clearTimeout(existingSession.qrTimeout);
           // A technical socket replacement must never log the WhatsApp device out.
@@ -441,9 +336,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         isConnected: false,
         retryCount: 0,
         lastActivity: new Date(),
-        lastPongReceived: new Date(),
-        connectionHealthy: false,
-        consecutiveFailures: 0,
         connectionAttemptId
       };
 
@@ -508,9 +400,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrTimeout = undefined;
           session.isConnected = true;
           session.retryCount = 0;
-          session.connectionHealthy = true;
-          session.consecutiveFailures = 0;
-          session.lastPongReceived = new Date();
 
           const phone = socket.user?.id?.split(':')[0]?.replace('@s.whatsapp.net', '');
 
@@ -555,9 +444,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             qrReject = undefined;
           }
           session.isConnected = false;
-          session.connectionHealthy = false;
 
-          if (session.pingInterval) clearInterval(session.pingInterval);
 
           const boomError = lastDisconnect?.error as import('@hapi/boom').Boom<any> | Error | undefined;
           const statusCode = boomError && 'output' in boomError ? boomError.output?.statusCode : undefined;
@@ -683,7 +570,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         attemptRetired = true;
         this.baileysSessions.delete(instanceId);
         session.isConnected = false;
-        if (session.pingInterval) clearInterval(session.pingInterval);
         if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
         session.socket.end();
         qrResolve = undefined;
@@ -909,7 +795,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       // Remove ownership before logout; the resulting close event is intentional
       // and must not start the automatic reconnection loop.
       this.baileysSessions.delete(instanceId);
-      if (session.pingInterval) clearInterval(session.pingInterval);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
 
@@ -947,7 +832,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (session) {
       // A restart is a transport operation, not a user logout. Preserve creds.json.
       this.baileysSessions.delete(instanceId);
-      if (session.pingInterval) clearInterval(session.pingInterval);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
       session.isConnected = false;
