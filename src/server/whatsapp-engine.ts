@@ -585,15 +585,19 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           };
           const status = statusByCode[numericStatus] || statusByName[String(update.status).toUpperCase()];
           if (!status) continue;
-          const saved = db.updateMessageStatusByProviderId(instanceId, key.id, status);
-          if (saved) {
-            this.broadcast('message.status', {
-              instanceId,
-              messageId: saved.id,
-              providerMessageId: key.id,
-              conversationId: saved.conversationId,
-              status
-            });
+          try {
+            const saved = db.updateMessageStatusByProviderId(instanceId, key.id, status);
+            if (saved) {
+              this.broadcast('message.status', {
+                instanceId,
+                messageId: saved.id,
+                providerMessageId: key.id,
+                conversationId: saved.conversationId,
+                status
+              });
+            }
+          } catch (err) {
+            console.error(`[Baileys:${instanceId}] Failed to persist receipt for ${key.id}:`, err);
           }
         }
       });
