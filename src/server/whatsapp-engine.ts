@@ -1070,10 +1070,16 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const product = db.getProduct(productId);
     if (!product) throw new Error('Produto não encontrado no catálogo');
 
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    let contact = db.getContacts().find(c => c.phone === cleanPhone);
+    const recipient = this.normalizeContactAddress(toPhone);
+    const cleanPhone = recipient.phone;
+    let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
     if (!contact) {
-      contact = db.createContact({ name: `Lead ${cleanPhone.slice(-4)}`, phone: cleanPhone, source: 'Catalog Inquiry' });
+      contact = db.createContact({
+        name: cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Lead ${cleanPhone.slice(-4)}`,
+        phone: cleanPhone,
+        whatsappJid: recipient.jid,
+        source: 'Catalog Inquiry'
+      });
     }
 
     const conversation = db.createOrGetConversation(instanceId, contact);
@@ -1082,9 +1088,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const productText = `*${product.title}*\n${product.description}\n\n💰 *R$ ${product.price.toFixed(2)}*\n📦 SKU: ${product.sku}`;
 
     if (product.imageUrl) {
-      await this.sendBaileysMessage(instanceId, cleanPhone, productText, 'image', product.imageUrl, `${product.sku}.jpg`);
+      await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'image', product.imageUrl, `${product.sku}.jpg`);
     } else {
-      await this.sendBaileysMessage(instanceId, cleanPhone, productText, 'text');
+      await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'text');
     }
 
     const message = db.addMessage({
@@ -1113,10 +1119,16 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   async sendInteractive(instanceId: string, toPhone: string, interactiveData: ChatMessage['interactiveData']): Promise<ChatMessage> {
     if (!interactiveData) throw new Error('Dados interativos inválidos');
 
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    let contact = db.getContacts().find(c => c.phone === cleanPhone);
+    const recipient = this.normalizeContactAddress(toPhone);
+    const cleanPhone = recipient.phone;
+    let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
     if (!contact) {
-      contact = db.createContact({ name: `Lead ${cleanPhone.slice(-4)}`, phone: cleanPhone, source: 'Interactive Message' });
+      contact = db.createContact({
+        name: cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Lead ${cleanPhone.slice(-4)}`,
+        phone: cleanPhone,
+        whatsappJid: recipient.jid,
+        source: 'Interactive Message'
+      });
     }
 
     const conversation = db.createOrGetConversation(instanceId, contact);
@@ -1150,7 +1162,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       throw new Error('Instância Baileys não conectada');
     }
     {
-      const jid = `${cleanPhone}@s.whatsapp.net`;
+      const jid = recipient.jid;
       if (buttons.length > 0) {
         await session.socket.sendMessage(jid, {
           text: messageContent,
