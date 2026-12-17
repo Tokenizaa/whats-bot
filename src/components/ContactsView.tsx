@@ -273,7 +273,7 @@ Marcos Pontes,5512987654321,Aero Tech,marcos@aerotech.com,Tech`);
                     </td>
 
                     <td className="py-3 px-4">
-                      <span className="font-mono text-emerald-400 font-medium">+{contact.phone}</span>
+                      <span className="font-mono text-emerald-400 font-medium">{contact.phone.startsWith('LID:') ? 'Identificador privado do WhatsApp' : `+${contact.phone}`}</span>
                     </td>
 
                     <td className="py-3 px-4 text-gray-300">
@@ -297,7 +297,7 @@ Marcos Pontes,5512987654321,Aero Tech,marcos@aerotech.com,Tech`);
                     <td className="py-3 px-4 text-right">
                       <div className="flex items-center justify-end space-x-2">
                         <button
-                          onClick={() => onOpenChatWithPhone(contact.phone)}
+                          onClick={() => onOpenChatWithPhone(contact.whatsappJid || contact.phone)}
                           className="p-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white transition"
                           title="Abrir Chat WhatsApp"
                         >
