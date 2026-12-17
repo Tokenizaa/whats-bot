@@ -24,22 +24,22 @@ export const SdkDocsView: React.FC = () => {
   };
 
   const sdkCode = `/**
- * @waconnect/sdk - Node.js SDK Oficial para WA Connect
- * Instalação: npm install @waconnect/sdk
+ * Cliente REST de exemplo para WhatsBot
+ * Copie este cliente para seu projeto e forneça um JWT de sessão
  */
 
 export interface WAClientConfig {
   baseUrl: string;
-  apiKey: string;
+  accessToken: string;
 }
 
 export class WhatsAppClient {
   private baseUrl: string;
-  private apiKey: string;
+  private accessToken: string;
 
   constructor(config: WAClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\\/$/, '');
-    this.apiKey = config.apiKey;
+    this.accessToken = config.accessToken;
   }
 
   private async request(endpoint: string, options: RequestInit = {}) {
@@ -47,7 +47,7 @@ export class WhatsAppClient {
       ...options,
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': \`Bearer \${this.apiKey}\`,
+        'Authorization': \`Bearer \${this.accessToken}\`,
         ...options.headers,
       },
     });
@@ -117,7 +117,7 @@ app.use(express.json());
 
 const whatsapp = new WhatsAppClient({
   baseUrl: process.env.WA_CONNECT_URL || 'http://localhost:3000',
-  apiKey: process.env.WA_API_KEY || 'wac_live_your_key',
+  accessToken: process.env.WA_ACCESS_TOKEN || 'seu_jwt_de_sessao',
 });
 
 // Endpoint que recebe notificação de compra e dispara WhatsApp + cria Lead
@@ -152,7 +152,7 @@ import { WhatsAppClient } from '@waconnect/sdk';
 
 const whatsapp = new WhatsAppClient({
   baseUrl: process.env.WA_CONNECT_URL!,
-  apiKey: process.env.WA_API_KEY!,
+  accessToken: process.env.WA_ACCESS_TOKEN!,
 });
 
 export async function POST(req: Request) {
@@ -185,9 +185,9 @@ export async function POST(req: Request) {
             <Code2 className="w-3.5 h-3.5" />
             <span>Desenvolvedores & Acoplamento Modular</span>
           </div>
-          <h1 className="text-xl font-bold text-white tracking-tight">API REST & SDK Node.js</h1>
+          <h1 className="text-xl font-bold text-white tracking-tight">API REST & cliente Node.js</h1>
           <p className="text-xs text-gray-400 mt-0.5">
-            Instale o motor WhatsApp uma única vez e conecte qualquer aplicação externa através da API REST, Webhooks e do pacote NPM @waconnect/sdk.
+            Instale o motor WhatsApp uma única vez e conecte qualquer aplicação externa através da API REST e Webhooks, usando um JWT obtido no login.
           </p>
         </div>
 
@@ -199,7 +199,7 @@ export async function POST(req: Request) {
               activeTab === 'sdk' ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'
             }`}
           >
-            SDK Oficial Node.js
+            Cliente Node.js
           </button>
           <button
             onClick={() => setActiveTab('rest')}
@@ -229,7 +229,7 @@ export async function POST(req: Request) {
                 <Terminal className="w-4 h-4 text-emerald-400" />
                 <span>Pacote TypeScript / JavaScript: @waconnect/sdk</span>
               </h2>
-              <p className="text-xs text-gray-400">Pronto para ser copiado ou publicado no NPM de sua organização.</p>
+              <p className="text-xs text-gray-400">Exemplo para copiar e adaptar; este repositório não publica um pacote npm.</p>
             </div>
 
             <button
