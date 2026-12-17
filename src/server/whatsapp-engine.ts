@@ -1450,17 +1450,37 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   }) {
     const config = db.getChatbotConfig();
     if (!config.enabled) return;
-    const localDayKey = (date: Date) =>
-      `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    const businessTimezone = config.businessHours.timezone || 'America/Sao_Paulo';
+    const localDayKey = (date: Date) => {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: businessTimezone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(date);
+      const part = (type: string) => parts.find(item => item.type === type)?.value || '';
+      return `${part('year')}-${part('month')}-${part('day')}`;
+    };
 
     if (config.businessHours.enabled) {
       const now = new Date();
       const [startHour, startMinute] = config.businessHours.start.split(':').map(Number);
       const [endHour, endMinute] = config.businessHours.end.split(':').map(Number);
-      const currentMinutes = now.getHours() * 60 + now.getMinutes();
+      const timeParts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: businessTimezone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23'
+      }).formatToParts(now);
+      const currentHour = Number(timeParts.find(item => item.type === 'hour')?.value);
+      const currentMinute = Number(timeParts.find(item => item.type === 'minute')?.value);
+      const currentMinutes = currentHour * 60 + currentMinute;
       const startMinutes = startHour * 60 + startMinute;
       const endMinutes = endHour * 60 + endMinute;
-      const isWorkingDay = config.businessHours.workDays.includes(now.getDay());
+      const weekday = new Intl.DateTimeFormat('en-US', { timeZone: businessTimezone, weekday: 'short' })
+        .format(now).toLowerCase();
+      const weekdayNumber: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+      const isWorkingDay = config.businessHours.workDays.includes(weekdayNumber[weekday]);
       const inBusinessHours = isWorkingDay &&
         Number.isFinite(startMinutes) &&
         Number.isFinite(endMinutes) &&
