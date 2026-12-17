@@ -982,9 +982,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     this.reconnectTimers.delete(instanceId);
     this.reconnectAttempts.delete(instanceId);
     const session = this.baileysSessions.get(instanceId);
+    const pendingConnection = this.connectingPromises.get(instanceId);
     this.connectionCancels.get(instanceId)?.(new Error('Connection explicitly disconnected'));
     this.connectionCancels.delete(instanceId);
     this.connectingPromises.delete(instanceId);
+    // Wait for an in-flight auth-state load to observe cancellation before deleting files.
+    if (pendingConnection) await pendingConnection.catch(() => undefined);
     if (session) {
       // Remove ownership before logout; the resulting close event is intentional
       // and must not start the automatic reconnection loop.
@@ -1029,9 +1032,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!db.getInstance(instanceId)) throw new Error('Instância não encontrada');
 
     db.addLog('info', 'baileys', `Reiniciando transporte da instância "${instanceId}" sem desparear...`);
+    const pendingConnection = this.connectingPromises.get(instanceId);
     this.connectionCancels.get(instanceId)?.(new Error('Connection transport restart requested'));
     this.connectionCancels.delete(instanceId);
     this.connectingPromises.delete(instanceId);
+    // Do not start a replacement socket while the previous auth-state load is still running.
+    if (pendingConnection) await pendingConnection.catch(() => undefined);
     if (session) {
       // A restart is a transport operation, not a user logout. Preserve creds.json.
       this.baileysSessions.delete(instanceId);
