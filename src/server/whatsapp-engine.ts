@@ -830,7 +830,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       return {
         url: `data:${mimeType};base64,${base64}`,
-        fileName: m.documentMessage?.fileName || m.imageMessage ? 'image.jpg' : m.videoMessage ? 'video.mp4' : m.audioMessage ? 'audio.ogg' : 'file',
+        fileName: m.documentMessage?.fileName || (m.imageMessage ? 'image.jpg' : m.videoMessage ? 'video.mp4' : m.audioMessage ? 'audio.ogg' : 'file'),
         fileSize: buffer.length.toString()
       };
     } catch (err) {
