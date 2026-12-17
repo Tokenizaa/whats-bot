@@ -1123,6 +1123,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         whatsappJid: recipient.jid,
         source: 'Catalog Inquiry'
       });
+    } else if (contact.whatsappJid !== recipient.jid) {
+      contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
     }
 
     const conversation = db.createOrGetConversation(instanceId, contact);
@@ -1175,6 +1177,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         whatsappJid: recipient.jid,
         source: 'Interactive Message'
       });
+    } else if (contact.whatsappJid !== recipient.jid) {
+      contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
     }
 
     const conversation = db.createOrGetConversation(instanceId, contact);
