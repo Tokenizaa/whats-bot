@@ -1318,7 +1318,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         for (const action of auto.actions) {
           if (action.type === 'send_message' && action.config.message) {
             setTimeout(async () => {
-              await this.sendMessage(context.instanceId, context.contact.phone, action.config.message);
+              await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, action.config.message);
             }, 1000);
           } else if (action.type === 'create_lead') {
             const existingLead = db.getLeads().find(l => l.contactId === context.contact.id);
@@ -1373,7 +1373,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const matchOption = config.menuOptions.find(opt => opt.key === context.userMessage.trim());
     if (matchOption) {
       setTimeout(async () => {
-        await this.sendMessage(context.instanceId, context.contact.phone, matchOption.response);
+        await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, matchOption.response);
       }, 1000);
       return;
     }
@@ -1382,7 +1382,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       setTimeout(async () => {
         try {
           const aiReply = await aiService.generateChatbotReply(context.userMessage, [], config.aiPrompt);
-          if (aiReply) await this.sendMessage(context.instanceId, context.contact.phone, aiReply);
+          if (aiReply) await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, aiReply);
         } catch (err) {
           console.error('[Chatbot AI Error]', err);
         }
