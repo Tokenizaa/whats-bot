@@ -1495,12 +1495,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           !Number.isNaN(lastNotice.getTime()) &&
           localDayKey(lastNotice) === localDayKey(now);
         if (config.outOfOfficeMessage && !alreadyNotifiedToday) {
-          db.updateConversation(context.conversation.id, { lastOutOfOfficeAt: now.toISOString() });
           void this.sendMessage(
             context.instanceId,
             context.contact.whatsappJid || context.contact.phone,
             config.outOfOfficeMessage
-          ).catch(err => db.addLog('error', 'ai', `Falha ao enviar mensagem fora do expediente: ${err instanceof Error ? err.message : String(err)}`));
+          ).then(() => {
+            db.updateConversation(context.conversation.id, { lastOutOfOfficeAt: now.toISOString() });
+          }).catch(err => db.addLog('error', 'ai', `Falha ao enviar mensagem fora do expediente: ${err instanceof Error ? err.message : String(err)}`));
         }
         return;
       }
