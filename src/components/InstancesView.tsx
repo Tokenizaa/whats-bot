@@ -73,6 +73,7 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
     // pelo refreshAll do SSE), não da resposta síncrona desta chamada.
     try {
       await api.connectInstance(inst.id);
+      onRefresh();
     } catch (err) {
       console.error('Error starting Baileys connection:', err);
     } finally {
