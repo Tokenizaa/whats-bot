@@ -601,7 +601,7 @@ class DatabaseService {
         'instances', 'contacts', 'conversations', 'messages', 'pipelines',
         'leads', 'automations', 'chatbot_config', 'webhooks', 'webhook_logs',
         'users', 'auth_users', 'auth_sessions', 'api_keys', 'system_logs',
-        'products', 'campaigns'
+        'products', 'templates', 'flows', 'campaigns'
       ];
       const hasPersistedData = persistedTables.some((table) => {
         const row = this.sqliteDb.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number };
