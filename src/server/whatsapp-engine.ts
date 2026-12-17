@@ -326,6 +326,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       }
     };
     this.connectionCancels.set(instanceId, cancelConnection);
+    const assertAttemptActive = () => {
+      if (attemptRetired || this.isShuttingDown || this.connectionCancels.get(instanceId) !== cancelConnection) {
+        throw new Error('Tentativa de conexão Baileys cancelada ou substituída');
+      }
+    };
 
     // Guarda a promise para evitar sockets duplicados enquanto a conexão está em andamento
     this.connectingPromises.set(instanceId, qrPromise);
@@ -356,6 +361,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
           if (existingSession.qrTimeout) clearTimeout(existingSession.qrTimeout);
           if (existingSession.pendingCredsSave) await existingSession.pendingCredsSave;
+          assertAttemptActive();
           // A technical socket replacement must never log the WhatsApp device out.
           existingSession.socket.end(new Error('Replacing obsolete Baileys socket'));
         } catch {}
@@ -368,6 +374,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // Load auth state from file system (preserva credenciais de sessões já pareadas)
       const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+      // Disconnect/restart may have happened while the file-backed auth state was loading.
+      // Never create a socket after its connection attempt has been cancelled.
+      assertAttemptActive();
 
       // Create socket
       const logFn = (level: string, args: any[]) => {
