@@ -601,7 +601,7 @@ app.post('/api/campaigns/:id/start', async (req, res) => {
 
   for (const contact of contacts) {
     try {
-      await whatsappEngine.sendMessage(camp.instanceId, contact.phone, camp.message, 'text');
+      await whatsappEngine.sendMessage(camp.instanceId, contact.whatsappJid || contact.phone, camp.message, 'text');
       sent++;
     } catch {
       failed++;
