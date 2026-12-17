@@ -338,6 +338,7 @@ export async function POST(req: Request) {
             <pre className="p-3 bg-[#0F172A] border border-[#1E293B] rounded-xl text-emerald-400 font-mono text-[11px] overflow-x-auto">
 {`curl -X POST http://localhost:3000/api/messages/send \\
   -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer $WA_ACCESS_TOKEN" \\
   -d '{
     "instanceId": "inst-vendas",
     "to": "5511998877665",
