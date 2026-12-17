@@ -16,12 +16,17 @@ export class AIService {
 
     if (this.ai && process.env.GEMINI_API_KEY) {
       try {
+        const historyText = history
+          .map(message => `${message.role === 'user' ? 'Cliente' : 'Atendente'}: ${message.content}`)
+          .join('\n');
         const response = await this.ai.models.generateContent({
           model: 'gemini-2.5-flash',
           contents: [
             {
               role: 'user',
-              parts: [{ text: `Instrução do Sistema: ${prompt}\n\nMensagem do cliente: ${userMessage}` }]
+              parts: [{
+                text: `Instrução do Sistema: ${prompt}\n\nHistórico recente:\n${historyText || '(sem mensagens anteriores)'}\n\nMensagem atual do cliente: ${userMessage}`
+              }]
             }
           ]
         });
