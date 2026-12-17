@@ -566,36 +566,46 @@ app.get('/api/campaigns', (req, res) => {
 });
 
 app.post('/api/campaigns', requirePermission('campaigns', 'write'), (req, res) => {
-  const { name, message, instanceId, targetTags, audienceCount } = req.body;
+  const { name, message, instanceId, targetTags } = req.body;
   if (!name || !message || !instanceId) {
     return res.status(400).json({ error: 'Nome, mensagem e instanceId são obrigatórios' });
   }
   const inst = db.getInstance(instanceId);
   if (!inst) return res.status(404).json({ error: 'Instância não encontrada' });
 
-  const contacts = db.getContacts().filter(c => c.optInStatus === 'OPT_IN');
-  const audience = audienceCount || contacts.length;
+  const tags = Array.isArray(targetTags) ? targetTags : [];
+  const contacts = db.getContacts().filter(c =>
+    c.optInStatus === 'OPT_IN' && (tags.length === 0 || tags.some((tag: string) => c.tags.includes(tag)))
+  );
 
   const camp = db.createCampaign({
     name,
     message,
     instanceId,
     status: 'scheduled',
-    audienceCount: Math.max(audience, contacts.length),
-    targetTags: targetTags || []
+    audienceCount: contacts.length,
+    targetTags: tags
   });
   res.status(201).json(camp);
 });
 
-app.post('/api/campaigns/:id/start', async (req, res) => {
+app.post('/api/campaigns/:id/start', requirePermission('campaigns', 'write'), async (req, res) => {
   const camp = db.getCampaigns().find(c => c.id === req.params.id);
   if (!camp) return res.status(404).json({ error: 'Campanha não encontrada' });
+  if (camp.status === 'running' || camp.status === 'completed') {
+    return res.status(409).json({ error: 'Esta campanha já foi iniciada ou concluída' });
+  }
+  if (whatsappEngine.getStatus(camp.instanceId) !== 'connected') {
+    return res.status(409).json({ error: 'A instância WhatsApp da campanha não está conectada' });
+  }
 
   db.updateCampaign(camp.id, { status: 'running' });
   whatsappEngine.broadcast('campaign.updated', { id: camp.id, status: 'running' });
 
-  // Disparo real via Baileys para contatos opt-in
-  const contacts = db.getContacts().filter(c => c.optInStatus === 'OPT_IN');
+  const tags: string[] = camp.targetTags || [];
+  const contacts = db.getContacts().filter(c =>
+    c.optInStatus === 'OPT_IN' && (tags.length === 0 || tags.some(tag => c.tags.includes(tag)))
+  );
   let sent = 0;
   let failed = 0;
 
@@ -603,20 +613,22 @@ app.post('/api/campaigns/:id/start', async (req, res) => {
     try {
       await whatsappEngine.sendMessage(camp.instanceId, contact.whatsappJid || contact.phone, camp.message, 'text');
       sent++;
-    } catch {
+    } catch (err) {
       failed++;
+      db.addLog('error', 'campaign', `Falha no envio da campanha "${camp.name}" para o contato ${contact.id}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   const updated = db.updateCampaign(camp.id, {
     status: 'completed',
     sentCount: sent,
-    deliveredCount: sent,
+    deliveredCount: 0,
     readCount: 0,
-    failedCount: failed
+    failedCount: failed,
+    audienceCount: contacts.length
   });
   whatsappEngine.broadcast('campaign.updated', updated);
-  db.addLog('info', 'campaign', `Campanha "${camp.name}" concluída: ${sent} enviadas, ${failed} falhas.`);
+  db.addLog('info', 'campaign', `Campanha "${camp.name}" concluída: ${sent} aceitas pelo socket, ${failed} falhas.`);
 
   res.json({ message: 'Disparo de campanha concluído', campaign: updated });
 });
