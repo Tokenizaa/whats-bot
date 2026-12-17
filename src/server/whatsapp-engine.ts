@@ -215,6 +215,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
               failureReason: `Falha ao restaurar sessão: ${err.message}`
             });
             this.broadcast('instance.updated', { instanceId: instance.id, status: 'error' });
+            // A transient startup/network timeout must not permanently strand a valid auth state.
+            if (fs.existsSync(credsPath)) this.handleReconnection(instance.id);
           });
         } else {
           // Remove orphaned Signal key files too; a later QR must start from a clean auth state.
@@ -727,10 +729,16 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // Timeout para o QR Code (30 segundos). Se o Baileys não emitir QR nesse período,
       // a promise é resolvida sem QR e o frontend exibe erro.
+      const hasStoredCredentials = fs.existsSync(path.join(sessionPath, 'creds.json'));
+      const startupTimeoutMs = hasStoredCredentials ? 90000 : 30000;
       session.qrTimeout = setTimeout(() => {
         if (!qrResolve || this.baileysSessions.get(instanceId) !== session) return;
-        const timeoutError = new Error('Timeout aguardando QR Code do WhatsApp');
-        console.error(`[Baileys:${instanceId}] QR timeout after 30s; retiring socket attempt ${connectionAttemptId}`);
+        const timeoutError = new Error(
+          hasStoredCredentials
+            ? 'Timeout aguardando abertura da sessão WhatsApp restaurada'
+            : 'Timeout aguardando QR Code do WhatsApp'
+        );
+        console.error(`[Baileys:${instanceId}] Connection startup timeout after ${startupTimeoutMs}ms; retiring socket attempt ${connectionAttemptId}`);
         // Retire ownership before ending the socket so its close event cannot
         // schedule a reconnect for an attempt that has already timed out.
         attemptRetired = true;
@@ -743,7 +751,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         this.broadcast('instance.updated', { instanceId, status: 'error' });
         qrReject?.(timeoutError);
         qrReject = undefined;
-      }, 30000);
+      }, startupTimeoutMs);
       session.qrTimeout.unref?.();
 
       // Aguarda o resultado: QR Code, conexão aberta, ou timeout
