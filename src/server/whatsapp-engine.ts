@@ -887,6 +887,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       this.baileysSessions.delete(instanceId);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
+      if (session.pendingCredsSave) await session.pendingCredsSave;
 
       try {
         await session.socket.logout();
