@@ -1386,7 +1386,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     const webhooks = db.getWebhooks().filter(w =>
       w.isActive &&
       (!onlyWebhookId || w.id === onlyWebhookId) &&
-      (w.events.includes(event) || w.events.includes('*'))
+      (onlyWebhookId !== undefined || w.events.includes(event) || w.events.includes('*'))
     );
     const results: Array<{ webhookId: string; statusCode: number; ok: boolean; response: string }> = [];
 
