@@ -1058,6 +1058,10 @@ class DatabaseService {
       };
       this.data.conversations.unshift(conv);
       this.saveData();
+    } else if (contact.whatsappJid && conv.whatsappJid !== contact.whatsappJid) {
+      conv.whatsappJid = contact.whatsappJid;
+      conv.contactPhone = contact.phone;
+      this.saveData();
     }
     return conv;
   }
