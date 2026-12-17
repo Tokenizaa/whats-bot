@@ -38,11 +38,23 @@ export function generateRefreshToken(): string {
 
 export function verifyToken(token: string): JWTPayload | null {
   try {
-    const [header, claims, signature] = token.split('.');
-    const expectedSignature = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${claims}`).digest('base64url');
-    if (signature !== expectedSignature) return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [header, claims, signature] = parts;
+    const parsedHeader = JSON.parse(Buffer.from(header, 'base64url').toString());
+    if (parsedHeader.alg !== 'HS256' || parsedHeader.typ !== 'JWT') return null;
+
+    const expectedSignature = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${claims}`).digest();
+    const providedSignature = Buffer.from(signature, 'base64url');
+    if (
+      providedSignature.length !== expectedSignature.length ||
+      !crypto.timingSafeEqual(providedSignature, expectedSignature)
+    ) return null;
+
     const payload = JSON.parse(Buffer.from(claims, 'base64url').toString()) as JWTPayload;
-    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    const now = Math.floor(Date.now() / 1000);
+    if (!payload.sub || !payload.sid || !Number.isFinite(payload.exp) || payload.exp <= now) return null;
+    if (!Number.isFinite(payload.iat) || payload.iat > now + 60) return null;
     return payload;
   } catch {
     return null;
@@ -66,9 +78,8 @@ export async function authenticateRequest(req: any): Promise<AuthenticatedReques
   const payload = verifyToken(token);
   if (!payload) return null;
 
-  // Look up session by user ID from JWT payload
-  const sessions = db.getAuthSessionsByUserId(payload.sub);
-  const session = sessions.find(s => new Date(s.expiresAt) > new Date());
+  // The JWT must belong to the exact still-active session that issued it.
+  const session = db.getAuthSessionsByUserId(payload.sub).find(s => s.id === payload.sid);
   if (!session) return null;
 
   const user = db.getAuthUser(payload.sub);
