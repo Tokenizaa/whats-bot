@@ -415,10 +415,18 @@ app.get('/api/instances/:id', (req, res) => {
   res.json({ ...inst, status: whatsappEngine.getStatus(inst.id) });
 });
 
-app.delete('/api/instances/:id', requirePermission('instances', 'write'), (req, res) => {
-  const success = db.deleteInstance(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Instância não encontrada' });
-  res.json({ message: 'Instância removida com sucesso' });
+app.delete('/api/instances/:id', requirePermission('instances', 'write'), async (req, res) => {
+  try {
+    if (!db.getInstance(req.params.id)) return res.status(404).json({ error: 'Instância não encontrada' });
+    // Stop the live socket and erase its auth files before deleting its DB record.
+    await whatsappEngine.disconnect(req.params.id);
+    const success = db.deleteInstance(req.params.id);
+    if (!success) return res.status(404).json({ error: 'Instância não encontrada' });
+    res.json({ message: 'Instância removida com sucesso' });
+  } catch (err: any) {
+    console.error(`[API] Failed to delete WhatsApp instance ${req.params.id}:`, err);
+    res.status(500).json({ error: 'Falha ao encerrar e excluir a instância' });
+  }
 });
 
 // Connection is asynchronous: start the Baileys socket and return immediately.
