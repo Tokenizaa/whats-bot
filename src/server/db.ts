@@ -649,25 +649,47 @@ class DatabaseService {
       throw new Error('SQLite persisted data could not be read safely. Startup aborted to prevent data loss.');
     }
 
-    const initialData: DatabaseSchema = {
-      instances: INITIAL_INSTANCES,
-      contacts: INITIAL_CONTACTS,
-      conversations: INITIAL_CONVERSATIONS,
-      messages: INITIAL_MESSAGES,
-      pipelines: [INITIAL_PIPELINE],
-      leads: INITIAL_LEADS,
-      automations: INITIAL_AUTOMATIONS,
-      chatbot: INITIAL_CHATBOT,
-      webhooks: INITIAL_WEBHOOKS,
-      webhookLogs: [],
-      users: INITIAL_USERS,
-      authUsers: INITIAL_AUTH_USERS,
-      authSessions: [],
-      apiKeys: INITIAL_API_KEYS,
-      logs: INITIAL_LOGS,
-      products: INITIAL_PRODUCTS,
-      campaigns: INITIAL_CAMPAIGNS
-    };
+    const initialData: DatabaseSchema = process.env.NODE_ENV === 'production'
+      ? {
+          // Production starts with a clean workspace, never demo contacts or
+          // pre-approved marketing recipients.
+          instances: [],
+          contacts: [],
+          conversations: [],
+          messages: [],
+          pipelines: [INITIAL_PIPELINE],
+          leads: [],
+          automations: [],
+          chatbot: INITIAL_CHATBOT,
+          webhooks: [],
+          webhookLogs: [],
+          users: [],
+          authUsers: [],
+          authSessions: [],
+          apiKeys: [],
+          logs: [],
+          products: [],
+          campaigns: []
+        }
+      : {
+          instances: INITIAL_INSTANCES,
+          contacts: INITIAL_CONTACTS,
+          conversations: INITIAL_CONVERSATIONS,
+          messages: INITIAL_MESSAGES,
+          pipelines: [INITIAL_PIPELINE],
+          leads: INITIAL_LEADS,
+          automations: INITIAL_AUTOMATIONS,
+          chatbot: INITIAL_CHATBOT,
+          webhooks: INITIAL_WEBHOOKS,
+          webhookLogs: [],
+          users: INITIAL_USERS,
+          authUsers: INITIAL_AUTH_USERS,
+          authSessions: [],
+          apiKeys: INITIAL_API_KEYS,
+          logs: INITIAL_LOGS,
+          products: INITIAL_PRODUCTS,
+          campaigns: INITIAL_CAMPAIGNS
+        };
 
     this.syncAllToSqlite(initialData);
     return initialData;
@@ -739,7 +761,7 @@ class DatabaseService {
           c.phone || '',
           c.email ?? null,
           c.company ?? null,
-          c.optInStatus || 'OPT_IN',
+          c.optInStatus || 'PENDING',
           JSON.stringify(c),
           c.createdAt || new Date().toISOString()
         );
