@@ -1075,6 +1075,16 @@ class DatabaseService {
     return this.data.messages.filter(m => m.conversationId === conversationId);
   }
 
+  updateMessageStatusByProviderId(instanceId: string, providerMessageId: string, status: ChatMessage['status']): ChatMessage | null {
+    const message = this.data.messages.find(m =>
+      m.instanceId === instanceId && m.providerMessageId === providerMessageId
+    );
+    if (!message) return null;
+    message.status = status;
+    this.saveData();
+    return message;
+  }
+
   addMessage(message: Omit<ChatMessage, 'id' | 'timestamp'> & { id?: string; timestamp?: string }): ChatMessage {
     const newMsg: ChatMessage = {
       id: message.id || `msg-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
