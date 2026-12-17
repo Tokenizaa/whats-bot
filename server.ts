@@ -428,15 +428,15 @@ const startInstanceConnection = (instanceId: string, res: any) => {
   return res.status(202).json({ instanceId, status: 'connecting' });
 };
 
-app.get('/api/instances/:id/qrcode', (req, res) => {
+app.get('/api/instances/:id/qrcode', requirePermission('instances', 'write'), (req, res) => {
   startInstanceConnection(req.params.id, res);
 });
 
-app.post('/api/instances/:id/connect', (req, res) => {
+app.post('/api/instances/:id/connect', requirePermission('instances', 'write'), (req, res) => {
   startInstanceConnection(req.params.id, res);
 });
 
-app.post('/api/instances/:id/confirm-pairing', async (req, res) => {
+app.post('/api/instances/:id/confirm-pairing', requirePermission('instances', 'write'), async (req, res) => {
   try {
     const inst = await whatsappEngine.confirmPairing(req.params.id);
     res.json(inst);
@@ -445,7 +445,7 @@ app.post('/api/instances/:id/confirm-pairing', async (req, res) => {
   }
 });
 
-app.post('/api/instances/:id/disconnect', async (req, res) => {
+app.post('/api/instances/:id/disconnect', requirePermission('instances', 'write'), async (req, res) => {
   try {
     await whatsappEngine.disconnect(req.params.id);
     res.json({ message: 'Instância desconectada' });
@@ -454,7 +454,7 @@ app.post('/api/instances/:id/disconnect', async (req, res) => {
   }
 });
 
-app.post('/api/instances/:id/restart', async (req, res) => {
+app.post('/api/instances/:id/restart', requirePermission('instances', 'write'), async (req, res) => {
   try {
     await whatsappEngine.restart(req.params.id);
     res.json({ message: 'Instância reiniciada' });
@@ -464,7 +464,7 @@ app.post('/api/instances/:id/restart', async (req, res) => {
 });
 
 // --- Messages (Baileys) ---
-app.post('/api/messages/send', async (req, res) => {
+app.post('/api/messages/send', requirePermission('contacts', 'write'), async (req, res) => {
   try {
     const { instanceId, to, text, content, type, mediaUrl, fileName } = req.body;
     const messageContent = text || content;
@@ -478,7 +478,7 @@ app.post('/api/messages/send', async (req, res) => {
   }
 });
 
-app.post('/api/messages/send-product', async (req, res) => {
+app.post('/api/messages/send-product', requirePermission('contacts', 'write'), async (req, res) => {
   try {
     const { instanceId, to, productId } = req.body;
     if (!instanceId || !to || !productId) {
@@ -491,7 +491,7 @@ app.post('/api/messages/send-product', async (req, res) => {
   }
 });
 
-app.post('/api/messages/send-interactive', async (req, res) => {
+app.post('/api/messages/send-interactive', requirePermission('contacts', 'write'), async (req, res) => {
   try {
     const { instanceId, to, interactiveData } = req.body;
     if (!instanceId || !to || !interactiveData) {
@@ -861,7 +861,7 @@ app.delete('/api/webhooks/:id', requirePermission('webhooks', 'write'), (req, re
   res.json({ message: 'Webhook excluído com sucesso' });
 });
 
-app.post('/api/webhooks/:id/test', async (req, res) => {
+app.post('/api/webhooks/:id/test', requirePermission('webhooks', 'write'), async (req, res) => {
   const wh = db.getWebhooks().find(w => w.id === req.params.id);
   if (!wh) return res.status(404).json({ error: 'Webhook não encontrado' });
 
