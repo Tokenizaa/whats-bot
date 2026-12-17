@@ -16,13 +16,14 @@ export function normalizeContactAddress(address: string): NormalizedWhatsAppAddr
   const value = address.trim();
   if (!value) throw new Error('Destino WhatsApp inválido');
 
+  const digits = value.replace(/\D/g, '');
   const jid = value.includes('@')
     ? jidNormalizedUser(value)
     : value.startsWith('LID:')
-      ? `${value.slice(4)}@lid`
-      : `${value.replace(/\\D/g, '')}@s.whatsapp.net`;
+      ? value.slice(4) + '@lid'
+      : digits + '@s.whatsapp.net';
 
-  if (jid === '@s.whatsapp.net' || jid === '@lid') {
+  if (jid === '@s.whatsapp.net' || jid === '@lid' || (!value.includes('@') && !value.startsWith('LID:') && !digits)) {
     throw new Error('Destino WhatsApp inválido');
   }
 
