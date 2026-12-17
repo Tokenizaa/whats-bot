@@ -65,6 +65,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   private sessionsDir: string;
   private baileysSessions: Map<string, BaileysSession> = new Map();
   private connectingPromises: Map<string, Promise<{ qrCode?: string; pairingCode?: string }>> = new Map();
+  private connectionCancels: Map<string, (reason: Error) => void> = new Map();
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
@@ -234,6 +235,16 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       qrResolve = resolve;
       qrReject = reject;
     });
+    const cancelConnection = (reason: Error) => {
+      attemptRetired = true;
+      if (qrResolve && qrReject) {
+        const reject = qrReject;
+        qrResolve = undefined;
+        qrReject = undefined;
+        reject(reason);
+      }
+    };
+    this.connectionCancels.set(instanceId, cancelConnection);
 
     // Guarda a promise para evitar sockets duplicados enquanto a conexão está em andamento
     this.connectingPromises.set(instanceId, qrPromise);
@@ -392,6 +403,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (qrResolve) {
             qrResolve!({ qrCode: qrCodeDataUrl });
             qrResolve = undefined;
+            qrReject = undefined;
           }
         }
 
@@ -430,6 +442,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (qrResolve) {
             qrResolve!({ qrCode: undefined, pairingCode: undefined });
             qrResolve = undefined;
+            qrReject = undefined;
           }
         }
 
@@ -460,6 +473,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
             // Limpa a sessão antiga do Map para forçar criação de novo socket
             this.baileysSessions.delete(instanceId);
+            this.connectionCancels.get(instanceId)?.(new Error('Baileys restartRequired'));
 
             // Remove a promise em andamento para permitir nova tentativa
             this.connectingPromises.delete(instanceId);
@@ -607,6 +621,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       // An older attempt must not delete the promise belonging to a newer attempt.
       if (this.connectingPromises.get(instanceId) === qrPromise) {
         this.connectingPromises.delete(instanceId);
+      }
+      if (this.connectionCancels.get(instanceId) === cancelConnection) {
+        this.connectionCancels.delete(instanceId);
       }
     }
   }
@@ -791,6 +808,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     // Close Baileys socket
     const session = this.baileysSessions.get(instanceId);
+    this.connectionCancels.get(instanceId)?.(new Error('Connection explicitly disconnected'));
+    this.connectionCancels.delete(instanceId);
+    this.connectingPromises.delete(instanceId);
     if (session) {
       // Remove ownership before logout; the resulting close event is intentional
       // and must not start the automatic reconnection loop.
@@ -829,6 +849,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     if (!db.getInstance(instanceId)) throw new Error('Instância não encontrada');
 
     db.addLog('info', 'baileys', `Reiniciando transporte da instância "${instanceId}" sem desparear...`);
+    this.connectionCancels.get(instanceId)?.(new Error('Connection transport restart requested'));
+    this.connectionCancels.delete(instanceId);
+    this.connectingPromises.delete(instanceId);
     if (session) {
       // A restart is a transport operation, not a user logout. Preserve creds.json.
       this.baileysSessions.delete(instanceId);
@@ -837,7 +860,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       session.isConnected = false;
       session.socket.end();
     }
-    this.connectingPromises.delete(instanceId);
     db.updateInstance(instanceId, { status: 'reconnecting', qrCode: undefined, pairingCode: undefined });
     this.broadcast('instance.updated', { instanceId, status: 'reconnecting' });
     await new Promise(r => setTimeout(r, 1000));
