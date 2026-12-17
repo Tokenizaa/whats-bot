@@ -210,14 +210,19 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             });
             this.broadcast('instance.updated', { instanceId: instance.id, status: 'error' });
           });
-        } else if (instance.status === 'connected' || instance.status === 'connecting' || instance.status === 'reconnecting' || instance.status === 'qrcode') {
-          db.updateInstance(instance.id, {
+        } else {
+          // Remove orphaned Signal key files too; a later QR must start from a clean auth state.
+          const sessionPath = path.join(this.sessionsDir, instance.id);
+          if (fs.existsSync(sessionPath)) fs.rmSync(sessionPath, { recursive: true, force: true });
+          if (instance.status === 'connected' || instance.status === 'connecting' || instance.status === 'reconnecting' || instance.status === 'qrcode') {
+            db.updateInstance(instance.id, {
             status: 'disconnected',
             qrCode: undefined,
             pairingCode: undefined,
-            failureReason: 'Credenciais Baileys não encontradas neste armazenamento'
-          });
-          this.broadcast('instance.updated', { instanceId: instance.id, status: 'disconnected' });
+              failureReason: 'Credenciais Baileys não encontradas neste armazenamento'
+            });
+            this.broadcast('instance.updated', { instanceId: instance.id, status: 'disconnected' });
+          }
         }
       }
     } catch (err) {
@@ -579,9 +584,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
               uptimeSeconds: 0
             });
 
-            const credsPath = path.join(sessionPath, 'creds.json');
-            if (fs.existsSync(credsPath)) {
-              fs.unlinkSync(credsPath);
+            // A logged-out/bad-session state invalidates the entire multi-file auth store.
+            if (session.pendingCredsSave) {
+              await session.pendingCredsSave.catch(err => console.warn('[Baileys] Falha ao aguardar persistência antes da limpeza:', err));
+            }
+            if (fs.existsSync(sessionPath)) {
+              fs.rmSync(sessionPath, { recursive: true, force: true });
             }
 
             this.broadcast('instance.updated', { instanceId, status: 'disconnected' });
@@ -974,7 +982,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       this.baileysSessions.delete(instanceId);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
       if (session.qrTimeout) clearTimeout(session.qrTimeout);
-      if (session.pendingCredsSave) await session.pendingCredsSave;
+      if (session.pendingCredsSave) {
+        await session.pendingCredsSave.catch(err => console.warn('[Baileys] Falha ao aguardar persistência antes do logout:', err));
+      }
 
       try {
         await session.socket.logout();
@@ -983,11 +993,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       }
     }
 
-    // Clear creds file for baileys
+    // Clear the complete multi-file auth state, not only creds.json.
     const sessionPath = path.join(this.sessionsDir, instanceId);
-    const credsPath = path.join(sessionPath, 'creds.json');
-    if (fs.existsSync(credsPath)) {
-      fs.unlinkSync(credsPath);
+    if (fs.existsSync(sessionPath)) {
+      fs.rmSync(sessionPath, { recursive: true, force: true });
     }
 
     db.updateInstance(instanceId, {
