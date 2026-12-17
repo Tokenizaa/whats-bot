@@ -98,7 +98,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (!initialPhone || conversations.length === 0) return;
     const digits = initialPhone.replace(/\D/g, '');
     const match = conversations.find(
-      c => c.contactPhone === initialPhone || c.contactPhone.replace(/\D/g, '') === digits
+      c => c.whatsappJid === initialPhone || c.contactPhone === initialPhone || c.contactPhone.replace(/\D/g, '') === digits
     );
     if (match) {
       setSelectedConvId(match.id);
@@ -110,7 +110,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }, [initialPhone, conversations, onInitialPhoneHandled]);
 
   const currentConv = conversations.find(c => c.id === selectedConvId);
-  const currentContact = contacts.find(c => c.phone === currentConv?.contactPhone);
+  const currentContact = contacts.find(c => c.whatsappJid === currentConv?.whatsappJid || c.phone === currentConv?.contactPhone);
   const currentLead = leads.find(l => l.contactPhone === currentConv?.contactPhone);
   const currentInstance = instances.find(i => i.id === currentConv?.instanceId) || instances[0];
 
@@ -142,7 +142,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       const newMsg = await api.sendMessage({
         instanceId: activeInstance.id,
-        to: currentConv.contactPhone,
+        to: currentConv.whatsappJid || currentConv.contactPhone,
         text: text.trim(),
         type: 'text'
       });
@@ -165,7 +165,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const activeInstance = currentInstance || instances[0];
       const newMsg = await api.sendProduct({
         instanceId: activeInstance.id,
-        to: currentConv.contactPhone,
+        to: currentConv.whatsappJid || currentConv.contactPhone,
         productId: prod.id
       });
       setMessages(prev => [...prev, newMsg]);
@@ -183,7 +183,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const activeInstance = currentInstance || instances[0];
       const newMsg = await api.sendInteractive({
         instanceId: activeInstance.id,
-        to: currentConv.contactPhone,
+        to: currentConv.whatsappJid || currentConv.contactPhone,
         interactiveData: {
           type: 'buttons',
           header: interHeader,
@@ -380,7 +380,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       Baileys Web
                     </span>
                   </div>
-                  <p className="text-xs text-gray-400">+{currentConv.contactPhone} • Atendente: {currentConv.assignedAgentName || 'Sem atendente'}</p>
+                  <p className="text-xs text-gray-400">{currentConv.contactPhone.startsWith('LID:') ? 'Identificador privado do WhatsApp' : `+${currentConv.contactPhone}`} • Atendente: {currentConv.assignedAgentName || 'Sem atendente'}</p>
                 </div>
               </div>
 
@@ -683,7 +683,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className="w-16 h-16 text-lg mx-auto mb-2 border-zinc-700"
               />
               <h4 className="text-sm font-bold text-white">{currentConv.contactName}</h4>
-              <p className="text-xs text-emerald-400 font-medium">+{currentConv.contactPhone}</p>
+              <p className="text-xs text-emerald-400 font-medium">{currentConv.contactPhone.startsWith('LID:') ? 'Identificador privado do WhatsApp' : `+${currentConv.contactPhone}`}</p>
             </div>
 
             {/* Opt-in & Compliance Badge */}
