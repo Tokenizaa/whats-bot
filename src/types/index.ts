@@ -234,6 +234,7 @@ export interface ChatbotConfig {
     start: string;
     end: string;
     workDays: number[];
+    timezone?: string;
   };
   menuOptions: {
     id: string;
