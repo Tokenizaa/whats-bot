@@ -512,7 +512,8 @@ const INITIAL_CHATBOT: ChatbotConfig = {
     enabled: true,
     start: '09:00',
     end: '18:00',
-    workDays: [1, 2, 3, 4, 5]
+    workDays: [1, 2, 3, 4, 5],
+    timezone: 'America/Sao_Paulo'
   },
   menuOptions: [
     {
