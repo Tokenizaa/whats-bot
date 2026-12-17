@@ -255,7 +255,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                   <option value="keyword_matched">Palavra-chave Identificada na Mensagem</option>
                   <option value="contact_created">Novo Contato Cadastrado</option>
                   <option value="message_received">Qualquer Mensagem Recebida</option>
-                  <option value="lead_stage_changed">Lead Movido de Etapa no CRM</option>
+                  
                 </select>
               </div>
 
@@ -281,6 +281,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                 >
                   <option value="send_message">Enviar Mensagem WhatsApp</option>
                   <option value="create_lead">Criar Oportunidade no Funil CRM</option>
+                  <option value="move_lead">Mover Lead de Etapa no CRM</option>
                   <option value="add_tag">Adicionar Tag ao Contato</option>
                   <option value="trigger_webhook">Disparar Webhook para URL Externa</option>
                 </select>
