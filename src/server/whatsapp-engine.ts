@@ -1450,6 +1450,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   }) {
     const config = db.getChatbotConfig();
     if (!config.enabled) return;
+    const localDayKey = (date: Date) =>
+      `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
     if (config.businessHours.enabled) {
       const now = new Date();
@@ -1471,7 +1473,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           : undefined;
         const alreadyNotifiedToday = lastNotice &&
           !Number.isNaN(lastNotice.getTime()) &&
-          dateKeyForChatbot(lastNotice) === dateKeyForChatbot(now);
+          localDayKey(lastNotice) === localDayKey(now);
         if (config.outOfOfficeMessage && !alreadyNotifiedToday) {
           db.updateConversation(context.conversation.id, { lastOutOfOfficeAt: now.toISOString() });
           void this.sendMessage(
