@@ -504,7 +504,7 @@ app.post('/api/messages/send-interactive', requirePermission('contacts', 'write'
   }
 });
 
-app.post('/api/messages/simulate-incoming', async (req, res) => {
+app.post('/api/messages/simulate-incoming', requireAuth(['super_admin', 'admin']), async (req, res) => {
   try {
     const { instanceId, from, name, content, type, mediaUrl } = req.body;
     if (!instanceId || !from || !content) {
@@ -885,7 +885,7 @@ app.get('/api/analytics', (req, res) => {
 });
 
 // --- Users & Team ---
-app.get('/api/users', (req, res) => {
+app.get('/api/users', requirePermission('users', 'read'), (req, res) => {
   res.json(db.getUsers());
 });
 
@@ -916,7 +916,7 @@ app.get('/api/system/sqlite-status', requireAuth(), (req, res) => {
   res.json(db.getSqliteDiagnostics());
 });
 
-app.post('/api/system/sqlite-reinstall', requireAuth(['super_admin', 'admin']), (req, res) => {
+app.post('/api/system/sqlite-reinstall', requireAuth(['super_admin']), (req, res) => {
   res.json(db.reinitializeSqlite());
 });
 
