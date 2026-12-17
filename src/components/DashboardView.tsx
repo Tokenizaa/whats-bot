@@ -418,7 +418,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {agent.resolvedChats}
                       </td>
                       <td className="py-3 pl-2 text-right font-mono tabular-nums text-emerald-400">
-                        {agent.avgResponseMin} min
+                        {agent.avgResponseMin === null ? '—' : `${agent.avgResponseMin} min`}
                       </td>
                     </tr>
                   ))}
