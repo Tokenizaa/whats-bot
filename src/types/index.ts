@@ -123,6 +123,7 @@ export interface Conversation {
   contactPhone: string;
   /** Original WhatsApp chat JID used for replies (may be @lid). */
   whatsappJid?: string;
+  lastOutOfOfficeAt?: string;
   contactAvatar?: string;
   lastMessage?: string;
   lastMessageTimestamp?: string;
