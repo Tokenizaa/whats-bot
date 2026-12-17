@@ -88,9 +88,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       fs.mkdirSync(this.sessionsDir, { recursive: true });
     }
 
-    // Start global health check monitor
-    this.startHealthMonitor();
-
+    // Baileys already maintains its own websocket keepalive. Do not run a
+    // second, handcrafted IQ-ping loop that can misclassify a healthy socket.
     // Handle graceful shutdown
     this.setupGracefulShutdown();
 
@@ -111,8 +110,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         try {
           if (session.pingInterval) clearInterval(session.pingInterval);
           if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-          if (session.socket && session.isConnected) {
-            await session.socket.logout();
+          if (session.qrTimeout) clearTimeout(session.qrTimeout);
+          if (session.socket) {
+            // Process shutdown must preserve the paired device credentials.
+            session.socket.end(new Error(`Process shutdown: ${signal}`));
           }
         } catch (err) {
           console.warn(`[Baileys] Error during shutdown for ${instanceId}:`, err);
@@ -312,8 +313,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       return existingPromise;
     }
 
-    // Se já está conectada (socket ativo em memória), não inicia novo socket
+    // Reuse an already-connected socket or the still-valid QR currently shown.
     const existingSession = this.baileysSessions.get(instanceId);
+    if (existingSession?.qrCode && !existingSession.isConnected) {
+      return { qrCode: existingSession.qrCode, pairingCode: existingSession.pairingCode };
+    }
     if (existingSession && existingSession.isConnected) {
       db.updateInstance(instanceId, { status: 'connected' });
       this.broadcast('instance.updated', { instanceId, status: 'connected' });
@@ -467,6 +471,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             width: 320,
             color: { dark: '#000000', light: '#ffffff' }
           });
+          if (this.baileysSessions.get(instanceId) !== session) return;
 
           session.qrCode = qrCodeDataUrl;
           session.pairingCode = undefined;
@@ -519,7 +524,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrCode = undefined;
           session.phone = phone;
 
-          this.startPingInterval(instanceId);
+          // Connection health is determined by Baileys connection.update events;
+          // no custom IQ ping is sent here.
 
           this.broadcast('instance.updated', { instanceId, status: 'connected', phone });
           await this.dispatchWebhooks('instance.connected', { instanceId, phone });
@@ -537,6 +543,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         if (connection === 'close') {
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
           session.qrTimeout = undefined;
+          if (qrResolve) {
+            const closeError = new Error('Socket Baileys fechou antes de concluir a conexão');
+            qrReject?.(closeError);
+            qrResolve = undefined;
+            qrReject = undefined;
+          }
           session.isConnected = false;
           session.connectionHealthy = false;
 
@@ -614,6 +626,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // Handle incoming messages
       socket.ev.on('messages.upsert', async (m: { type: string; messages: proto.IWebMessageInfo[] }) => {
+        if (this.baileysSessions.get(instanceId) !== session) return;
         if (m.type === 'notify') {
           for (const msg of m.messages) {
             await this.handleIncomingMessage(instanceId, msg, socket);
@@ -623,6 +636,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // Handle message receipts (delivery/read)
       socket.ev.on('messages.update', async (updates: Array<{ key: proto.IMessageKey; update: Partial<proto.IWebMessageInfo> }>) => {
+        if (this.baileysSessions.get(instanceId) !== session) return;
         for (const { key, update } of updates) {
           if (update.status) {
             const statusStr = typeof update.status === 'string' ? update.status : String(update.status);
