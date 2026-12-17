@@ -210,7 +210,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             });
             this.broadcast('instance.updated', { instanceId: instance.id, status: 'error' });
           });
-        } else if (instance.status === 'connected' || instance.status === 'connecting' || instance.status === 'reconnecting') {
+        } else if (instance.status === 'connected' || instance.status === 'connecting' || instance.status === 'reconnecting' || instance.status === 'qrcode') {
           db.updateInstance(instance.id, {
             status: 'disconnected',
             qrCode: undefined,
@@ -253,7 +253,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       if (this.isSessionReady(session)) return 'connected';
       if (session?.qrCode) return 'qrcode';
       if (session) return 'reconnecting';
-      if (inst.status === 'connected' || inst.status === 'connecting' || inst.status === 'reconnecting') {
+      if (inst.status === 'connected' || inst.status === 'connecting' || inst.status === 'reconnecting' || inst.status === 'qrcode') {
         const credsPath = path.join(this.sessionsDir, instanceId, 'creds.json');
         return fs.existsSync(credsPath) ? 'reconnecting' : 'disconnected';
       }
