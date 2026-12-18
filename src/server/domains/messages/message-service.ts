@@ -470,9 +470,79 @@ export class MessageService {
 
     const altJid = key.remoteJidAlt ?? null;
     const direction: 'inbound' | 'outbound' = key.fromMe ? 'outbound' : 'inbound';
-
     const extracted = extractContentFromWAMessage(input.waMessage);
-    if (!extracted.body && !input.downloadedMedia) {
+
+    // Baileys can emit our own message before sendMessage() resolves. Reconcile
+    // that echo with the already-created pending row instead of inserting a
+    // second visible message with the same provider ID.
+    if (direction === 'outbound' && providerMessageId) {
+      const pending = this.db
+        .prepare(
+          `SELECT id, state FROM messages
+           WHERE instance_id = ?
+             AND direction = 'outbound'
+             AND provider_message_id IS NULL
+             AND state IN ('queued', 'sending')
+             AND remote_jid IN (?, ?)
+             AND message_type = ?
+             AND body = ?
+             AND created_at >= ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`
+        )
+        .get(
+          input.instanceId,
+          remoteJid,
+          altJid ?? remoteJid,
+          input.downloadedMedia
+            ? inferMessageTypeFromMime(input.downloadedMedia.mimeType)
+            : extracted.messageType,
+          extracted.body,
+          new Date(Date.now() - 120_000).toISOString()
+        ) as { id: string; state: MessageState } | undefined;
+
+      if (pending) {
+        if (pending.state === 'queued') {
+          const started = this.stateMachine.transitionByInternalId({
+            internalMessageId: pending.id,
+            nextState: 'sending',
+            eventReceived: 'messages.upsert.outbound_echo',
+          });
+          if (started.transition) this.sink.onMessageTransition?.(started.transition);
+        }
+
+        const accepted = this.stateMachine.transitionByInternalId({
+          internalMessageId: pending.id,
+          nextState: 'sent',
+          eventReceived: 'messages.upsert.outbound_echo',
+          providerMessageId,
+          rawStatusCode: input.waMessage.status ?? 2,
+        });
+        if (accepted.transition) this.sink.onMessageTransition?.(accepted.transition);
+
+        const earlyReceipts = this.stateMachine.flushEarlyReceiptsForMessage(
+          input.instanceId,
+          pending.id,
+          providerMessageId
+        );
+        for (const transition of earlyReceipts) {
+          this.sink.onMessageTransition?.(transition);
+        }
+
+        const reconciled = this.getMessageById(pending.id);
+        if (reconciled) this.sink.onMessageUpdated?.(reconciled);
+        return reconciled;
+      }
+    }
+
+    // Do not silently discard an actual WhatsApp event just because media
+    // download failed or the message has no text caption.
+    const storedBody =
+      extracted.body ||
+      (!input.downloadedMedia && input.waMessage.message
+        ? '[Conteúdo recebido sem texto ou anexo recuperável]'
+        : '');
+    if (!storedBody && !input.downloadedMedia) {
       return null;
     }
 
@@ -530,7 +600,7 @@ export class MessageService {
         : mapBaileysStatusToMessageState(input.waMessage.status ?? null) ?? 'sent';
 
     const preview =
-      extracted.body ||
+      storedBody ||
       (input.downloadedMedia ? `[${msgType.toUpperCase()}] ${input.downloadedMedia.originalName}` : '');
 
     this.db.transaction(() => {
@@ -549,7 +619,7 @@ export class MessageService {
           contact.canonicalJid,
           direction,
           msgType,
-          extracted.body,
+          storedBody,
           mediaId,
           mappedStatus,
           input.waMessage.status ?? null,
