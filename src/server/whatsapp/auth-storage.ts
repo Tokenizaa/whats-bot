@@ -156,10 +156,7 @@ export class AuthStorage {
 
     let sqliteAuth: Awaited<ReturnType<typeof useSqliteAuthState>>;
     try {
-      sqliteAuth = await useSqliteAuthState({
-        dbPath,
-        driver: 'node:sqlite'
-      });
+      sqliteAuth = await useSqliteAuthState({ dbPath });
     } catch (err) {
       throw new CorruptAuthStateError(instanceId, err);
     }
