@@ -128,7 +128,7 @@ describe('Baileys Motor & Session Lifecycle', () => {
     }
   });
 
-  it('fences stale sockets during concurrent connects and wipes credentials only on loggedOut', async () => {
+  it('reuses active sockets, reconnects after restartRequired, and wipes credentials only on loggedOut', async () => {
     const rootDir = createTempRoot();
     const createdSockets: MockBaileysSocket[] = [];
     const socketFactory: BaileysSocketFactory = () => {
@@ -200,7 +200,7 @@ describe('Baileys Motor & Session Lifecycle', () => {
 
       // Wait for scheduled restartRequired reconnect (500ms)
       await new Promise((r) => setTimeout(r, 700));
-      assert.ok(createdSockets.length >= 3);
+      assert.equal(createdSockets.length, 2);
       const latestSock = createdSockets[createdSockets.length - 1];
 
       // Real 401 loggedOut wipes credentials cleanly
