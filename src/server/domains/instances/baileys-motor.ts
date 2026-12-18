@@ -160,13 +160,29 @@ export class BaileysMotor {
         const baileysLogger = createBaileysLoggerAdapter(this.logger, instanceId);
 
         let version: [number, number, number] | undefined;
+        let versionTimeout: NodeJS.Timeout | undefined;
         try {
-          const latest = await fetchLatestBaileysVersion();
+          // Version discovery is optional. Never let a slow upstream request
+          // keep the instance stuck in "connecting" before a QR can be emitted.
+          const latest = await Promise.race([
+            fetchLatestBaileysVersion(),
+            new Promise<never>((_, reject) => {
+              versionTimeout = setTimeout(
+                () => reject(new Error('Baileys version lookup timed out')),
+                5000
+              );
+            }),
+          ]);
           if (latest?.version) {
             version = latest.version;
           }
-        } catch {
-          // Fall back to Baileys default bundled version when offline
+        } catch (err) {
+          this.logger.warn('motor', 'Usando versão Baileys empacotada; consulta remota indisponível', {
+            instanceId,
+            context: { reason: err instanceof Error ? err.message : String(err) },
+          });
+        } finally {
+          if (versionTimeout) clearTimeout(versionTimeout);
         }
 
         const socket = this.socketFactory({
@@ -482,6 +498,24 @@ export class BaileysMotor {
 
     if (events['connection.update']) {
       const update = events['connection.update'];
+      if (update.connection || update.qr || update.isNewLogin) {
+        const disconnectError = update.lastDisconnect?.error;
+        const statusCode =
+          disconnectError && typeof (disconnectError as Boom).output?.statusCode === 'number'
+            ? (disconnectError as Boom).output.statusCode
+            : null;
+        this.logger.info('motor', 'Evento de conexão Baileys recebido', {
+          instanceId,
+          context: {
+            attemptId: session.attemptId,
+            connection: update.connection ?? null,
+            hasQr: Boolean(update.qr),
+            isNewLogin: Boolean(update.isNewLogin),
+            disconnectCode: statusCode,
+            disconnectMessage: disconnectError?.message ?? null,
+          },
+        });
+      }
 
       if (update.qr) {
         try {
