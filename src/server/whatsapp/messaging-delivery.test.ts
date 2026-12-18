@@ -1,346 +1,335 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  WAMessageStatus,
-  type AnyMessageContent,
-  type BaileysEventMap,
-  type WAMessage,
-  type WAMessageKey,
-  type proto
-} from '@whiskeysockets/baileys';
-import { WhatsAppProvider } from './whatsapp-provider';
+import { afterEach, describe, it } from 'node:test';
+import { proto, type AnyMessageContent, type BaileysEventMap, type WAMessage } from '@whiskeysockets/baileys';
 import { shouldTransitionMessageStatus } from './delivery-tracker';
-import type { ChatMessage } from '../../types';
+import { InstanceNotConnectedError } from './message-service';
 import type {
   BaileysSocketAdapter,
   OutboundMessageRecordStore,
   ProviderMessagePersistence,
   WhatsAppInboundMessageEvent
 } from './types';
+import { WhatsAppProvider } from './whatsapp-provider';
+import type { ChatMessage } from '../../types';
 
-class MessagingMockSocket implements BaileysSocketAdapter {
-  public user = { id: '5511999990000:1@s.whatsapp.net', name: 'Sender' };
-  public ws = { isOpen: true };
-  public sendCalls = 0;
-  public sendImpl: (jid: string, content: AnyMessageContent) => Promise<WAMessage | undefined> =
-    async (jid) => ({
-      key: { id: 'wa-msg-default', remoteJid: jid, fromMe: true },
-      message: { conversation: 'hello' }
-    });
-  private handlers: Array<(events: Partial<BaileysEventMap>) => Promise<void> | void> = [];
+class MessagingMockSocket {
+  private readonly emitter = new EventEmitter();
+  user = { id: '5511999990001@s.whatsapp.net', name: 'Atendimento' };
+  ws = { isOpen: true };
+  sentPayloads: Array<{ jid: string; content: AnyMessageContent }> = [];
+  nextSendHandler?: (jid: string, content: AnyMessageContent) => Promise<WAMessage | undefined>;
 
-  public ev = {
+  readonly ev = {
     process: (handler: (events: Partial<BaileysEventMap>) => Promise<void> | void) => {
-      this.handlers.push(handler);
+      const fn = (events: Partial<BaileysEventMap>) => void handler(events);
+      this.emitter.on('baileys', fn);
+      return () => this.emitter.off('baileys', fn);
     }
   };
 
-  async emitBatch(events: Partial<BaileysEventMap>): Promise<void> {
-    for (const h of this.handlers) {
-      await h(events);
+  async emitBaileys(events: Partial<BaileysEventMap>): Promise<void> {
+    const listeners = this.emitter.listeners('baileys') as Array<
+      (events: Partial<BaileysEventMap>) => unknown
+    >;
+    for (const listener of listeners) {
+      await listener(events);
     }
-  }
-
-  async sendMessage(jid: string, content: AnyMessageContent): Promise<WAMessage | undefined> {
-    this.sendCalls++;
-    return this.sendImpl(jid, content);
   }
 
   async requestPairingCode(): Promise<string> {
     return '0000-0000';
   }
 
-  end(): void {}
+  async sendMessage(jid: string, content: AnyMessageContent): Promise<WAMessage | undefined> {
+    this.sentPayloads.push({ jid, content });
+    if (this.nextSendHandler) {
+      return this.nextSendHandler(jid, content);
+    }
+    return {
+      key: { id: `wa_${this.sentPayloads.length}`, remoteJid: jid, fromMe: true },
+      message: { conversation: typeof (content as { text?: string }).text === 'string' ? (content as { text: string }).text : '' }
+    };
+  }
+
   async logout(): Promise<void> {}
+  end(): void {}
 }
 
-function createInMemoryStores() {
-  const messages = new Map<string, ChatMessage>();
-  const rawStore = new Map<string, { fromMe: boolean; remoteJid: string; raw: proto.IMessage }>();
+function createMemoryStores() {
+  const messages: ChatMessage[] = [];
+  const rawMessages = new Map<string, { fromMe: boolean; rawMessage: proto.IMessage }>();
 
   const outboundStore: OutboundMessageRecordStore = {
-    createPendingMessage(input) {
-      const record: ChatMessage = {
+    createPendingMessage: (input) => {
+      const msg: ChatMessage = {
         id: input.id,
-        conversationId: 'conv-test',
+        conversationId: 'conv-1',
         instanceId: input.instanceId,
         fromMe: true,
-        senderPhone: input.to,
+        senderPhone: 'me',
         type: input.type,
         content: input.content,
         mediaUrl: input.mediaUrl,
         fileName: input.fileName,
+        status: 'pending',
+        providerJid: input.providerJid,
         interactiveData: input.interactiveData,
         productData: input.productData,
         campaignId: input.campaignId,
-        status: 'pending',
-        providerJid: input.providerJid,
         timestamp: new Date().toISOString()
       };
-      messages.set(record.id, record);
-      return { ...record };
+      messages.push(msg);
+      return msg;
     },
-    updateMessageById(id, updates) {
-      const existing = messages.get(id);
-      if (!existing) return null;
-      const next = { ...existing, ...updates };
-      messages.set(id, next);
-      return { ...next };
+    updateMessageById: (id, updates) => {
+      const idx = messages.findIndex((m) => m.id === id);
+      if (idx === -1) return null;
+      messages[idx] = { ...messages[idx], ...updates };
+      return messages[idx];
     },
-    findMessageByProviderKey({ instanceId, providerMessageId, equivalentJids }) {
-      for (const msg of messages.values()) {
-        if (msg.instanceId !== instanceId || msg.providerMessageId !== providerMessageId) continue;
-        if (equivalentJids?.length && msg.providerJid && !equivalentJids.includes(msg.providerJid)) {
-          continue;
-        }
-        return { ...msg };
-      }
-      return null;
+    updateMessageByProviderKey: (params) => {
+      const jids = new Set([params.providerJid, ...(params.alternativeJids ?? [])].filter(Boolean));
+      const idx = messages.findIndex(
+        (m) =>
+          m.instanceId === params.instanceId &&
+          m.providerMessageId === params.providerMessageId &&
+          (jids.size === 0 || !m.providerJid || jids.has(m.providerJid))
+      );
+      if (idx === -1) return null;
+      messages[idx] = { ...messages[idx], ...params.updates };
+      return messages[idx];
     },
-    updateMessageByProviderKey({ instanceId, providerMessageId, equivalentJids, updates }) {
-      const found = this.findMessageByProviderKey({ instanceId, providerMessageId, equivalentJids });
-      if (!found || (found instanceof Promise)) return null;
-      return this.updateMessageById(found.id, updates);
+    findMessageByProviderKey: (params) => {
+      const jids = new Set([params.providerJid, ...(params.alternativeJids ?? [])].filter(Boolean));
+      return (
+        messages.find(
+          (m) =>
+            m.instanceId === params.instanceId &&
+            m.providerMessageId === params.providerMessageId &&
+            (jids.size === 0 || !m.providerJid || jids.has(m.providerJid))
+        ) ?? null
+      );
     }
   };
 
   const providerMessageStore: ProviderMessagePersistence = {
-    saveProviderMessage({ instanceId, providerMessageId, remoteJid, fromMe, rawMessage }) {
-      rawStore.set(`${instanceId}:${providerMessageId}`, {
-        fromMe,
-        remoteJid,
-        raw: rawMessage
+    saveProviderMessage: (params) => {
+      rawMessages.set(`${params.instanceId}:${params.providerMessageId}:${params.fromMe}`, {
+        fromMe: params.fromMe,
+        rawMessage: params.rawMessage
       });
     },
-    getProviderMessage(instanceId: string, key: WAMessageKey) {
+    getProviderMessage: (instanceId, key) => {
       if (!key.id) return undefined;
-      const row = rawStore.get(`${instanceId}:${key.id}`);
-      if (!row) return undefined;
-      if (typeof key.fromMe === 'boolean' && row.fromMe !== key.fromMe) return undefined;
-      if (key.remoteJid && row.remoteJid !== key.remoteJid) return undefined;
-      return row.raw;
+      const hit = rawMessages.get(`${instanceId}:${key.id}:${Boolean(key.fromMe)}`);
+      return hit?.rawMessage;
     }
   };
 
   return { messages, outboundStore, providerMessageStore };
 }
 
-function makeTempDir(t: test.TestContext): string {
+const tempDirs: string[] = [];
+function makeAuthDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-msg-test-'));
-  t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  tempDirs.push(dir);
   return dir;
 }
 
-test('Messaging & DeliveryTracker: correlates real receipts, enforces monotonic states, and replays early receipts', async (t) => {
-  const authDir = makeTempDir(t);
-  const { messages, outboundStore, providerMessageStore } = createInMemoryStores();
-  let capturedSocketConfig: any;
-  const mockSock = new MessagingMockSocket();
-
-  const provider = new WhatsAppProvider({
-    authDir,
-    outboundStore,
-    providerMessageStore,
-    connectionOptions: {
-      socketFactory: (cfg) => {
-        capturedSocketConfig = cfg;
-        return mockSock;
-      }
-    }
-  });
-  t.after(() => provider.stop());
-
-  await provider.connect('inst-m');
-  await mockSock.emitBatch({
-    'creds.update': { me: mockSock.user, registered: true } as any,
-    'connection.update': { connection: 'open' }
-  });
-
-  // 1. Standard lifecycle: sent -> delivered -> read, and monotonic regression guard
-  mockSock.sendImpl = async (jid) => ({
-    key: { id: 'wa-100', remoteJid: jid, fromMe: true },
-    message: { conversation: 'Olá cliente' }
-  });
-
-  const sent = await provider.sendMessage({
-    instanceId: 'inst-m',
-    to: '5511999991234',
-    type: 'text',
-    text: 'Olá cliente'
-  });
-  assert.equal(sent.status, 'sent');
-  assert.equal(sent.providerMessageId, 'wa-100');
-
-  // Verify Baileys getMessage callback resolves persisted raw message cleanly
-  const fetchedRaw = await capturedSocketConfig.getMessage({
-    id: 'wa-100',
-    remoteJid: '5511999991234@s.whatsapp.net',
-    fromMe: true
-  });
-  assert.equal(fetchedRaw?.conversation, 'Olá cliente');
-  const mismatchRaw = await capturedSocketConfig.getMessage({
-    id: 'wa-100',
-    remoteJid: '5511999991234@s.whatsapp.net',
-    fromMe: false
-  });
-  assert.equal(mismatchRaw, undefined);
-
-  await mockSock.emitBatch({
-    'messages.update': [
-      {
-        key: { id: 'wa-100', remoteJid: '5511999991234@s.whatsapp.net', fromMe: true },
-        update: { status: WAMessageStatus.DELIVERY_ACK }
-      }
-    ]
-  });
-  assert.equal(messages.get(sent.id)?.status, 'delivered');
-  assert.ok(messages.get(sent.id)?.deliveredAt);
-
-  await mockSock.emitBatch({
-    'message-receipt.update': [
-      {
-        key: { id: 'wa-100', remoteJid: '5511999991234@s.whatsapp.net', fromMe: true },
-        receipt: { userJid: '5511999991234@s.whatsapp.net', readTimestamp: 1730000000 }
-      }
-    ]
-  });
-  assert.equal(messages.get(sent.id)?.status, 'read');
-  assert.ok(messages.get(sent.id)?.readAt);
-
-  // Stale DELIVERY_ACK must NOT downgrade read -> delivered
-  await mockSock.emitBatch({
-    'messages.update': [
-      {
-        key: { id: 'wa-100', remoteJid: '5511999991234@s.whatsapp.net', fromMe: true },
-        update: { status: WAMessageStatus.DELIVERY_ACK }
-      }
-    ]
-  });
-  assert.equal(messages.get(sent.id)?.status, 'read');
-  assert.equal(shouldTransitionMessageStatus('read', 'delivered'), false);
-
-  // 2. Early receipt arriving BEFORE sendMessage resolves must be buffered & applied
-  mockSock.sendImpl = async (jid) => {
-    await mockSock.emitBatch({
-      'messages.update': [
-        {
-          key: { id: 'wa-early', remoteJid: jid, fromMe: true },
-          update: { status: WAMessageStatus.DELIVERY_ACK }
-        }
-      ]
-    });
-    return {
-      key: { id: 'wa-early', remoteJid: jid, fromMe: true },
-      message: { conversation: 'early receipt msg' }
-    };
-  };
-
-  const earlySent = await provider.sendMessage({
-    instanceId: 'inst-m',
-    to: '5511999995555',
-    type: 'text',
-    text: 'early receipt msg'
-  });
-  assert.equal(earlySent.status, 'delivered');
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
 });
 
-test('Messaging: distinguishes failed vs delivery_unknown (no auto-retry) and processes inbound notify upserts', async (t) => {
-  const authDir = makeTempDir(t);
-  const { messages, outboundStore, providerMessageStore } = createInMemoryStores();
-  const mockSock = new MessagingMockSocket();
-  const inboundEvents: WhatsAppInboundMessageEvent[] = [];
-
-  const provider = new WhatsAppProvider({
-    authDir,
-    outboundStore,
-    providerMessageStore,
-    connectionOptions: {
-      socketFactory: () => mockSock
-    }
-  });
-  t.after(() => provider.stop());
-  provider.on('message.inbound', (ev) => inboundEvents.push(ev));
-
-  await provider.connect('inst-e');
-  await mockSock.emitBatch({
-    'creds.update': { me: mockSock.user, registered: true } as any,
-    'connection.update': { connection: 'open' }
+describe('Messaging, receipts e inbound events (Baileys v7.2.2)', () => {
+  it('enforces monotonic delivery status transitions', () => {
+    assert.equal(shouldTransitionMessageStatus('pending', 'sent'), true);
+    assert.equal(shouldTransitionMessageStatus('sent', 'delivered'), true);
+    assert.equal(shouldTransitionMessageStatus('delivered', 'read'), true);
+    assert.equal(shouldTransitionMessageStatus('read', 'delivered'), false);
+    assert.equal(shouldTransitionMessageStatus('delivered', 'sent'), false);
+    assert.equal(shouldTransitionMessageStatus('sent', 'failed'), false);
   });
 
-  // Pre-send deterministic failure -> failed
-  mockSock.sendCalls = 0;
-  mockSock.sendImpl = async () => {
-    throw new Error('No Signal sessions for recipient');
-  };
-  await assert.rejects(() =>
-    provider.sendMessage({
-      instanceId: 'inst-e',
-      to: '5511977776666',
-      type: 'text',
-      text: 'msg fail'
-    })
-  );
-  const failedRecord = Array.from(messages.values()).find((m) => m.content === 'msg fail');
-  assert.equal(failedRecord?.status, 'failed');
-  assert.equal(mockSock.sendCalls, 1);
+  it('envia mensagem, correlaciona recibos antecipados e armazena rawMessage para retry getMessage', async () => {
+    const stores = createMemoryStores();
+    const sock = new MessagingMockSocket();
+    let capturedGetMessage!: (key: { id?: string | null; fromMe?: boolean | null }) => Promise<proto.IMessage | undefined>;
 
-  // Ambiguous transport timeout -> delivery_unknown with ZERO automatic retries
-  mockSock.sendCalls = 0;
-  mockSock.sendImpl = async () => {
-    throw new Error('Timed Out waiting for response');
-  };
-  await assert.rejects(() =>
-    provider.sendMessage({
-      instanceId: 'inst-e',
-      to: '5511977776666',
-      type: 'text',
-      text: 'msg timeout'
-    })
-  );
-  const unknownRecord = Array.from(messages.values()).find((m) => m.content === 'msg timeout');
-  assert.equal(unknownRecord?.status, 'delivery_unknown');
-  assert.equal(mockSock.sendCalls, 1, 'must never auto-retry delivery_unknown');
-
-  // Inbound notify upsert preserves LID and ignores append history sync
-  await mockSock.emitBatch({
-    'messages.upsert': {
-      type: 'append',
-      messages: [
-        {
-          key: { id: 'hist-1', remoteJid: '5511900000000@s.whatsapp.net', fromMe: false },
-          message: { conversation: 'history should be ignored' }
+    const provider = new WhatsAppProvider({
+      authDir: makeAuthDir(),
+      outboundStore: stores.outboundStore,
+      providerMessageStore: stores.providerMessageStore,
+      connectionOptions: {
+        socketFactory: (params) => {
+          capturedGetMessage = params.getMessage;
+          return sock as unknown as BaileysSocketAdapter;
         }
-      ]
-    }
-  });
-  assert.equal(inboundEvents.length, 0);
+      }
+    });
 
-  await mockSock.emitBatch({
-    'messages.upsert': {
-      type: 'notify',
-      messages: [
+    await assert.rejects(
+      () => provider.sendMessage({ instanceId: 'inst-msg', to: '5511999998888', type: 'text', text: 'Oi' }),
+      InstanceNotConnectedError
+    );
+
+    await provider.connect('inst-msg');
+    await sock.emitBaileys({ 'connection.update': { connection: 'open' } });
+
+    // Simula recibo chegando antes do resolve de sendMessage
+    sock.nextSendHandler = async (jid) => {
+      await sock.emitBaileys({
+        'messages.update': [
+          {
+            key: { id: 'wa_early_1', remoteJid: jid, fromMe: true },
+            update: { status: proto.WebMessageInfo.Status.DELIVERY_ACK }
+          }
+        ]
+      });
+      return {
+        key: { id: 'wa_early_1', remoteJid: jid, fromMe: true },
+        message: { conversation: 'Olá cliente' }
+      };
+    };
+
+    const result = await provider.sendMessage({
+      instanceId: 'inst-msg',
+      to: '+55 11 99999-8888',
+      type: 'text',
+      text: 'Olá cliente'
+    });
+
+    assert.equal(result.message.status, 'delivered');
+    assert.equal(result.providerMessageId, 'wa_early_1');
+
+    // Agora chega READ via message-receipt.update
+    await sock.emitBaileys({
+      'message-receipt.update': [
         {
-          key: { id: 'in-1', remoteJid: '88776655443322@lid', fromMe: false },
-          pushName: 'Cliente LID',
-          messageTimestamp: 1730000100,
-          message: {
-            buttonsResponseMessage: {
-              selectedButtonId: 'btn-1',
-              selectedDisplayText: 'Quero orçamento'
-            }
+          key: { id: 'wa_early_1', remoteJid: '5511999998888@s.whatsapp.net', fromMe: true },
+          receipt: {
+            userJid: '5511999998888@s.whatsapp.net',
+            readTimestamp: Math.floor(Date.now() / 1000)
           }
         }
       ]
-    }
+    });
+
+    assert.equal(stores.messages[0].status, 'read');
+    assert.ok(stores.messages[0].readAt);
+
+    // getMessage retorna rawMessage apenas com fromMe coerente
+    const foundOut = await capturedGetMessage({ id: 'wa_early_1', fromMe: true });
+    assert.equal(foundOut?.conversation, 'Olá cliente');
+    const wrongDirection = await capturedGetMessage({ id: 'wa_early_1', fromMe: false });
+    assert.equal(wrongDirection, undefined);
+
+    await provider.stop();
   });
 
-  assert.equal(inboundEvents.length, 1);
-  assert.equal(inboundEvents[0].chatJid, '88776655443322@lid');
-  assert.equal(inboundEvents[0].displayPhone, 'LID:88776655443322');
-  assert.equal(inboundEvents[0].content, 'Quero orçamento');
+  it('marca delivery_unknown em timeout de transporte sem tentar reenviar duplicado', async () => {
+    const stores = createMemoryStores();
+    const sock = new MessagingMockSocket();
+    const provider = new WhatsAppProvider({
+      authDir: makeAuthDir(),
+      outboundStore: stores.outboundStore,
+      providerMessageStore: stores.providerMessageStore,
+      connectionOptions: { socketFactory: () => sock as unknown as BaileysSocketAdapter }
+    });
+
+    await provider.connect('inst-timeout');
+    await sock.emitBaileys({ 'connection.update': { connection: 'open' } });
+
+    sock.nextSendHandler = async () => {
+      throw Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' });
+    };
+
+    await assert.rejects(() =>
+      provider.sendMessage({
+        instanceId: 'inst-timeout',
+        to: '5511988881111',
+        type: 'text',
+        text: 'Teste sem duplicidade'
+      })
+    );
+
+    assert.equal(sock.sentPayloads.length, 1);
+    assert.equal(stores.messages[0].status, 'delivery_unknown');
+    await provider.stop();
+  });
+
+  it('processa notify inbound + ephemeral + history lidPnMappings e ignora append/status', async () => {
+    const stores = createMemoryStores();
+    const sock = new MessagingMockSocket();
+    const inboundList: WhatsAppInboundMessageEvent[] = [];
+
+    const provider = new WhatsAppProvider({
+      authDir: makeAuthDir(),
+      outboundStore: stores.outboundStore,
+      providerMessageStore: stores.providerMessageStore,
+      connectionOptions: { socketFactory: () => sock as unknown as BaileysSocketAdapter }
+    });
+    provider.on('message.inbound', (evt) => inboundList.push(evt));
+
+    await provider.connect('inst-in');
+    await sock.emitBaileys({ 'connection.update': { connection: 'open' } });
+
+    await sock.emitBaileys({
+      'messaging-history.set': {
+        chats: [],
+        contacts: [],
+        messages: [],
+        lidPnMappings: [{ lid: '555666777@lid', pn: '5511955554444@s.whatsapp.net' }]
+      }
+    });
+
+    // append deve ser ignorado no inbox
+    await sock.emitBaileys({
+      'messages.upsert': {
+        type: 'append',
+        messages: [
+          {
+            key: { id: 'hist-1', remoteJid: '5511955554444@s.whatsapp.net', fromMe: false },
+            message: { conversation: 'Histórico antigo' }
+          }
+        ]
+      }
+    });
+    assert.equal(inboundList.length, 0);
+
+    // notify efêmero usando @lid já aprendido via history
+    await sock.emitBaileys({
+      'messages.upsert': {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'live-1', remoteJid: '555666777@lid', fromMe: false },
+            pushName: 'Maria',
+            message: {
+              ephemeralMessage: {
+                message: {
+                  conversation: 'Quero comprar agora'
+                }
+              }
+            }
+          },
+          {
+            key: { id: 'status-1', remoteJid: 'status@broadcast', fromMe: false },
+            message: { conversation: 'Status ignorado' }
+          }
+        ]
+      }
+    });
+
+    assert.equal(inboundList.length, 1);
+    assert.equal(inboundList[0].chatJid, '5511955554444@s.whatsapp.net');
+    assert.equal(inboundList[0].senderPhone, '5511955554444');
+    assert.equal(inboundList[0].content, 'Quero comprar agora');
+    await provider.stop();
+  });
 });

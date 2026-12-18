@@ -1,76 +1,35 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import type { AddressInfo } from 'node:net';
+import { afterEach, describe, it } from 'node:test';
 import express from 'express';
-import type { AnyMessageContent, BaileysEventMap, WAMessage } from '@whiskeysockets/baileys';
-import { createWhatsAppApiRouter } from './api-adapter';
-import { EventBus } from './observability';
-import { WhatsAppProvider } from './whatsapp-provider';
-import { CrmOrchestrator, createDbOutboundStore, createDbProviderMessagePersistence } from '../crm-orchestrator';
-import type { ChatMessage, WhatsAppInstance } from '../../types';
-import type { BaileysSocketAdapter } from './types';
+import { EventEmitter } from 'events';
+import type { AddressInfo } from 'net';
+import { InvalidRecipientError } from './recipient-resolver';
+import { InstanceNotConnectedError } from './message-service';
+import type { InstanceStateSnapshot, IWhatsAppProvider, WhatsAppSendResult } from './types';
+import type { ChatMessage, ProductItem, WhatsAppInstance } from '../../types';
 
-class HttpMockSocket implements BaileysSocketAdapter {
-  public user = { id: '5511999994444:1@s.whatsapp.net', name: 'API Tester' };
-  public ws = { isOpen: false };
-  public logoutCalls = 0;
-  private handlers: Array<(events: Partial<BaileysEventMap>) => Promise<void> | void> = [];
-
-  public ev = {
-    process: (handler: (events: Partial<BaileysEventMap>) => Promise<void> | void) => {
-      this.handlers.push(handler);
-    }
-  };
-
-  async emitBatch(events: Partial<BaileysEventMap>): Promise<void> {
-    for (const h of this.handlers) {
-      await h(events);
-    }
+const tempDbDirs: string[] = [];
+afterEach(() => {
+  while (tempDbDirs.length > 0) {
+    fs.rmSync(tempDbDirs.pop()!, { recursive: true, force: true });
   }
+});
 
-  async sendMessage(jid: string, _content: AnyMessageContent): Promise<WAMessage | undefined> {
-    return {
-      key: { id: 'api-msg-1', remoteJid: jid, fromMe: true },
-      message: { conversation: 'ok' }
-    };
-  }
-
-  async requestPairingCode(): Promise<string> {
-    return 'ZXCV-9876';
-  }
-
-  end(): void {
-    this.ws.isOpen = false;
-  }
-
-  async logout(): Promise<void> {
-    this.logoutCalls++;
-    this.ws.isOpen = false;
-  }
-}
-
-function makeTempDir(t: test.TestContext): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-api-test-'));
-  t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return dir;
-}
-
-test('API Adapter: exposes connect, pairing-code, status, restart, disconnect, and sendMessage contracts cleanly', async (t) => {
-  const authDir = makeTempDir(t);
-  const sockets: HttpMockSocket[] = [];
-  const emittedEvents: Array<{ event: string; data: any }> = [];
-
+async function createFakeRouterHarness() {
+  const tempDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-api-db-'));
+  tempDbDirs.push(tempDbDir);
+  process.env.SQLITE_STORAGE_DIR = tempDbDir;
+  const { createWhatsAppApiRouter } = await import('./api-adapter');
   const instances = new Map<string, WhatsAppInstance>([
     [
-      'inst-api',
+      'inst-1',
       {
-        id: 'inst-api',
-        name: 'API Instance',
+        id: 'inst-1',
+        name: 'Vendas',
         provider: 'baileys',
         status: 'disconnected',
         uptimeSeconds: 0,
@@ -81,19 +40,114 @@ test('API Adapter: exposes connect, pairing-code, status, restart, disconnect, a
       }
     ]
   ]);
-  const messages = new Map<string, ChatMessage>();
-  const rawStore = new Map<string, any>();
 
-  const dbStub: any = {
+  const products: ProductItem[] = [
+    {
+      id: 'prod-1',
+      title: 'Plano Pro',
+      price: 199.9,
+      currency: 'BRL',
+      description: 'Mensal',
+      imageUrl: 'https://example.com/pro.png',
+      sku: 'PRO-1',
+      inStock: true,
+      category: 'SaaS',
+      retailerId: 'ret_1'
+    }
+  ];
+
+  const messages: ChatMessage[] = [];
+  let connected = false;
+  let state: InstanceStateSnapshot = {
+    instanceId: 'inst-1',
+    attemptId: 1,
+    status: 'disconnected',
+    reconnectAttempt: 0,
+    hasRegisteredCredentials: false,
+    updatedAt: new Date().toISOString()
+  };
+
+  class FakeProvider extends EventEmitter implements IWhatsAppProvider {
+    async start() {}
+    async stop() {}
+    async connect(instanceId: string) {
+      state = { ...state, instanceId, status: 'connecting', attemptId: 2 };
+      return { instanceId, attemptId: 2, status: 'connecting' as const };
+    }
+    async requestPairingCode(instanceId: string) {
+      state = { ...state, instanceId, status: 'pairing', pairingCode: '1234-5678' };
+      return { instanceId, attemptId: 2, pairingCode: '1234-5678', status: 'pairing' as const };
+    }
+    async disconnect(instanceId: string) {
+      connected = false;
+      state = { ...state, instanceId, status: 'disconnected' };
+    }
+    async restart(instanceId: string) {
+      return this.connect(instanceId);
+    }
+    async removeInstance(instanceId: string) {
+      instances.delete(instanceId);
+    }
+    async sendMessage(input: {
+      instanceId: string;
+      to: string;
+      type: ChatMessage['type'];
+      text?: string;
+    }): Promise<WhatsAppSendResult> {
+      if (!connected) {
+        throw new InstanceNotConnectedError(input.instanceId, 'disconnected');
+      }
+      if (input.to.startsWith('LID:')) {
+        throw new InvalidRecipientError('LID visual inválido');
+      }
+      const msg: ChatMessage = {
+        id: `msg_${messages.length + 1}`,
+        conversationId: 'conv-1',
+        instanceId: input.instanceId,
+        fromMe: true,
+        senderPhone: 'me',
+        type: input.type,
+        content: input.text || 'ok',
+        status: 'sent',
+        providerJid: `${input.to.replace(/\D/g, '')}@s.whatsapp.net`,
+        providerMessageId: `wa_${messages.length + 1}`,
+        timestamp: new Date().toISOString()
+      };
+      messages.push(msg);
+      return { message: msg, providerMessageId: msg.providerMessageId, providerJid: msg.providerJid! };
+    }
+    getInstanceState(instanceId: string) {
+      return { ...state, instanceId };
+    }
+    getAllInstanceStates() {
+      return [state];
+    }
+    getActiveSessionCount() {
+      return connected ? 1 : 0;
+    }
+    getDiagnostics() {
+      return {
+        activeSockets: connected ? 1 : 0,
+        connectedInstances: connected ? 1 : 0,
+        connectingInstances: 0,
+        reconnectingInstances: 0,
+        instances: []
+      };
+    }
+    isConnected() {
+      return connected;
+    }
+  }
+
+  const fakeDb = {
     getInstances: () => Array.from(instances.values()),
     getInstance: (id: string) => instances.get(id),
-    createInstance: ({ name, phone }: any) => {
-      const id = `inst-${Date.now()}`;
-      const rec: WhatsAppInstance = {
-        id,
-        name,
-        phone,
+    createInstance: (p: { name: string; phone?: string }) => {
+      const created: WhatsAppInstance = {
+        id: `inst-${instances.size + 1}`,
+        name: p.name,
         provider: 'baileys',
+        phone: p.phone,
         status: 'disconnected',
         uptimeSeconds: 0,
         createdAt: new Date().toISOString(),
@@ -101,178 +155,122 @@ test('API Adapter: exposes connect, pairing-code, status, restart, disconnect, a
         messagesSent: 0,
         messagesReceived: 0
       };
-      instances.set(id, rec);
-      return rec;
-    },
-    updateInstance: (id: string, patch: any) => {
-      const prev = instances.get(id);
-      if (!prev) return null;
-      const next = { ...prev, ...patch };
-      instances.set(id, next);
-      return next;
+      instances.set(created.id, created);
+      return created;
     },
     deleteInstance: (id: string) => instances.delete(id),
-    getMessages: () => Array.from(messages.values()),
-    addMessage: (msg: any) => {
-      const id = msg.id || `msg-${Date.now()}`;
-      const rec: ChatMessage = {
-        id,
-        conversationId: msg.conversationId || 'conv-1',
-        instanceId: msg.instanceId,
-        fromMe: msg.fromMe ?? true,
-        senderPhone: msg.senderPhone || '',
-        type: msg.type || 'text',
-        content: msg.content || '',
-        status: msg.status || 'pending',
-        providerJid: msg.providerJid,
-        providerMessageId: msg.providerMessageId,
-        timestamp: new Date().toISOString()
-      };
-      messages.set(id, rec);
-      return rec;
-    },
-    updateMessageById: (id: string, patch: any) => {
-      const prev = messages.get(id);
-      if (!prev) return null;
-      const next = { ...prev, ...patch };
-      messages.set(id, next);
-      return next;
-    },
-    findMessageByProviderKey: ({ instanceId, providerMessageId }: any) => {
-      for (const m of messages.values()) {
-        if (m.instanceId === instanceId && m.providerMessageId === providerMessageId) return m;
-      }
-      return null;
-    },
-    updateMessageByProviderKey: () => null,
-    findConversationByTarget: () => ({ id: 'conv-1' }),
-    findOrCreateContactByIdentity: ({ chatJid, displayPhone }: any) => ({
-      id: 'c-1',
-      name: displayPhone,
-      phone: displayPhone,
-      whatsappJid: chatJid,
-      tags: []
-    }),
-    createOrGetConversation: () => ({ id: 'conv-1' }),
-    updateConversation: () => null,
-    saveProviderMessage: (p: any) => rawStore.set(`${p.instanceId}:${p.providerMessageId}`, p),
-    getProviderMessage: () => undefined,
-    deleteProviderMessagesByInstance: () => 0,
-    recalculateCampaignStats: () => undefined,
-    addLog: () => undefined,
-    getWebhooks: () => [],
-    getProduct: () => undefined
+    getProducts: () => products,
+    getMessages: (convId: string) => messages.filter((m) => m.conversationId === convId)
   };
 
-  const eventBus = new EventBus();
-  eventBus.on('event', (ev) => emittedEvents.push(ev));
-
-  const provider = new WhatsAppProvider({
-    authDir,
-    outboundStore: createDbOutboundStore(dbStub),
-    providerMessageStore: createDbProviderMessagePersistence(dbStub),
-    connectionOptions: {
-      socketFactory: () => {
-        const s = new HttpMockSocket();
-        sockets.push(s);
-        return s;
-      }
+  const fakeOrchestrator = {
+    handleIncomingConversationMessage: async (p: {
+      instanceId: string;
+      content: string;
+      type: ChatMessage['type'];
+    }) => {
+      const saved: ChatMessage = {
+        id: 'sim_1',
+        conversationId: 'conv-1',
+        instanceId: p.instanceId,
+        fromMe: false,
+        senderPhone: '5511999990000',
+        type: p.type,
+        content: p.content,
+        status: 'delivered',
+        timestamp: new Date().toISOString()
+      };
+      messages.push(saved);
+      return saved;
     }
-  });
-  t.after(() => provider.stop());
-
-  const orchestrator = new CrmOrchestrator(provider, eventBus, dbStub);
+  };
 
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as any).auth = { user: { id: 'admin-1', role: 'super_admin', email: 'admin@test.local' } };
+    (req as { auth?: unknown }).auth = {
+      user: { id: 'u1', role: 'super_admin', email: 'admin@test.local', status: 'active' }
+    };
     next();
   });
-  app.use('/api', createWhatsAppApiRouter({ provider, db: dbStub, orchestrator }));
+  app.use(
+    '/api',
+    createWhatsAppApiRouter({
+      provider: new FakeProvider(),
+      db: fakeDb as never,
+      orchestrator: fakeOrchestrator as never
+    })
+  );
 
-  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  return {
+    app,
+    setConnected: (val: boolean) => {
+      connected = val;
+      state = { ...state, status: val ? 'connected' : 'disconnected' };
+    }
+  };
+}
+
+describe('WhatsApp API Adapter Router', () => {
+  it('expõe rotas Baileys esperadas sem endpoint manual confirm-pairing e aplica códigos HTTP corretos', async () => {
+    const harness = await createFakeRouterHarness();
+    const server = http.createServer(harness.app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}/api`;
+
+      // Não deve existir rota de pareamento manual
+      const confirmRes = await fetch(`${base}/instances/inst-1/confirm-pairing`, { method: 'POST' });
+      assert.equal(confirmRes.status, 404);
+
+      const connectRes = await fetch(`${base}/instances/inst-1/connect`, { method: 'POST' });
+      assert.equal(connectRes.status, 202);
+
+      const pairingRes = await fetch(`${base}/instances/inst-1/pairing-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phoneNumber: '5511999998888' })
+      });
+      assert.equal(pairingRes.status, 200);
+      const pairingJson = (await pairingRes.json()) as { pairingCode: string };
+      assert.equal(pairingJson.pairingCode, '1234-5678');
+
+      // Disconnected send -> 409
+      const disconnectedSend = await fetch(`${base}/messages/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'inst-1', to: '5511999998888', text: 'Oi' })
+      });
+      assert.equal(disconnectedSend.status, 409);
+
+      // Connected send -> 201 and LID: -> 400
+      harness.setConnected(true);
+      const lidFail = await fetch(`${base}/messages/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'inst-1', to: 'LID:999', text: 'Oi' })
+      });
+      assert.equal(lidFail.status, 400);
+
+      const okSend = await fetch(`${base}/messages/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'inst-1', to: '5511999998888', text: 'Olá!' })
+      });
+      assert.equal(okSend.status, 201);
+
+      const simRes = await fetch(`${base}/messages/simulate-incoming`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'inst-1', from: '5511999990000', name: 'Ana', content: 'Oi' })
+      });
+      assert.equal(simRes.status, 201);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
   });
-  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-
-  const port = (server.address() as AddressInfo).port;
-  const baseUrl = `http://127.0.0.1:${port}`;
-
-  // Legacy confirm-pairing route must no longer exist
-  const legacyRes = await fetch(`${baseUrl}/api/instances/inst-api/confirm-pairing`, { method: 'POST' });
-  assert.equal(legacyRes.status, 404);
-
-  // Sending message while disconnected returns HTTP 409
-  const sendDisconnected = await fetch(`${baseUrl}/api/messages/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ instanceId: 'inst-api', to: '5511999998888', text: 'hi' })
-  });
-  assert.equal(sendDisconnected.status, 409);
-
-  // Connect returns 202 and triggers QR event via EventBus
-  const connectRes = await fetch(`${baseUrl}/api/instances/inst-api/connect`, { method: 'POST' });
-  assert.equal(connectRes.status, 202);
-  assert.equal(sockets.length, 1);
-
-  await sockets[0].emitBatch({ 'connection.update': { qr: 'qr-api-token' } });
-  const statusRes = await fetch(`${baseUrl}/api/instances/inst-api/status`);
-  assert.equal(statusRes.status, 200);
-  const statusJson = (await statusRes.json()) as any;
-  assert.equal(statusJson.status, 'qrcode');
-  assert.ok(emittedEvents.some((e) => e.event === 'instance.updated'));
-
-  // Request pairing code validates empty phone (400) and returns code (200)
-  const badPairing = await fetch(`${baseUrl}/api/instances/inst-api/pairing-code`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({})
-  });
-  assert.equal(badPairing.status, 400);
-
-  const okPairing = await fetch(`${baseUrl}/api/instances/inst-api/pairing-code`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ phoneNumber: '5511999994444' })
-  });
-  assert.equal(okPairing.status, 200);
-  const okPairingJson = (await okPairing.json()) as any;
-  assert.equal(okPairingJson.pairingCode, 'ZXCV-9876');
-  assert.equal(okPairingJson.status, 'pairing');
-
-  // Open socket and send message
-  await sockets[0].emitBatch({
-    'creds.update': { me: sockets[0].user, registered: true } as any,
-    'connection.update': { connection: 'open' }
-  });
-
-  const invalidRecipientRes = await fetch(`${baseUrl}/api/messages/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ instanceId: 'inst-api', to: 'LID:999', text: 'nope' })
-  });
-  assert.equal(invalidRecipientRes.status, 400);
-
-  const sendOk = await fetch(`${baseUrl}/api/messages/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ instanceId: 'inst-api', to: '5511988887777', text: 'hello' })
-  });
-  assert.equal(sendOk.status, 201);
-  const sentJson = (await sendOk.json()) as any;
-  assert.equal(sentJson.status, 'sent');
-  assert.equal(sentJson.providerMessageId, 'api-msg-1');
-
-  // Restart does NOT call logout()
-  const restartRes = await fetch(`${baseUrl}/api/instances/inst-api/restart`, { method: 'POST' });
-  assert.equal(restartRes.status, 202);
-  assert.equal(sockets[0].logoutCalls, 0);
-
-  // Explicit disconnect DOES call logout() and transitions to logged_out
-  const discRes = await fetch(`${baseUrl}/api/instances/inst-api/disconnect`, { method: 'POST' });
-  assert.equal(discRes.status, 200);
-  assert.equal(sockets[1].logoutCalls, 1);
-  const finalStatus = await (await fetch(`${baseUrl}/api/instances/inst-api/status`)).json() as any;
-  assert.equal(finalStatus.status, 'logged_out');
 });

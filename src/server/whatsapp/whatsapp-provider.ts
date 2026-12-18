@@ -1,122 +1,124 @@
 import { EventEmitter } from 'events';
-import type { ChatMessage } from '../../types';
 import { AuthStorage } from './auth-storage';
-import { ConnectionManager, type ConnectionManagerOptions } from './connection-manager';
+import { ConnectionManager } from './connection-manager';
 import { DeliveryTracker } from './delivery-tracker';
 import { EventProcessor } from './event-processor';
 import { MediaService } from './media-service';
 import { MessageService } from './message-service';
 import { WhatsAppObservability } from './observability';
 import { RecipientResolver } from './recipient-resolver';
-import { ReconnectionManager, type ReconnectionPolicyConfig } from './reconnection-manager';
+import { ReconnectionManager } from './reconnection-manager';
 import { SessionManager } from './session-manager';
 import type {
+  BaileysSocketFactory,
   ConnectionAttemptResult,
   InstanceStateSnapshot,
   IWhatsAppProvider,
   OutboundMessageRecordStore,
   PairingCodeResult,
   ProviderMessagePersistence,
+  ReconnectionPolicyConfig,
   WhatsAppDiagnosticsSummary,
   WhatsAppOutboundMessageInput,
-  WhatsAppProviderEventMap
+  WhatsAppProviderEventMap,
+  WhatsAppSendResult
 } from './types';
 
 export interface WhatsAppProviderOptions {
   authDir?: string;
   outboundStore: OutboundMessageRecordStore;
   providerMessageStore: ProviderMessagePersistence;
-  connectionOptions?: Omit<ConnectionManagerOptions, 'onStateChange'>;
-  reconnectionPolicy?: Partial<ReconnectionPolicyConfig>;
+  connectionOptions?: {
+    socketFactory?: BaileysSocketFactory;
+    knownInstanceIdsProvider?: () => string[];
+    qrTtlMs?: number;
+    pairingReadinessTimeoutMs?: number;
+  };
+  reconnectionPolicy?: ReconnectionPolicyConfig;
 }
 
 export class WhatsAppProvider extends EventEmitter implements IWhatsAppProvider {
-  public readonly observability: WhatsAppObservability;
-  public readonly authStorage: AuthStorage;
-  public readonly recipientResolver: RecipientResolver;
-  public readonly sessionManager: SessionManager;
-  public readonly reconnectionManager: ReconnectionManager;
-  public readonly mediaService: MediaService;
-  public readonly deliveryTracker: DeliveryTracker;
-  public readonly connectionManager: ConnectionManager;
-  public readonly eventProcessor: EventProcessor;
-  public readonly messageService: MessageService;
+  private readonly authStorage: AuthStorage;
+  private readonly sessionManager: SessionManager;
+  private readonly reconnectionManager: ReconnectionManager;
+  private readonly resolver: RecipientResolver;
+  private readonly mediaService: MediaService;
+  private readonly deliveryTracker: DeliveryTracker;
+  private readonly observability: WhatsAppObservability;
+  private readonly eventProcessor: EventProcessor;
+  private readonly connectionManager: ConnectionManager;
+  private readonly messageService: MessageService;
 
   constructor(options: WhatsAppProviderOptions) {
     super();
 
-    this.observability = new WhatsAppObservability();
-    this.observability.on('log', (entry) => this.emit('log', entry));
-
+    this.observability = new WhatsAppObservability((entry) => {
+      this.emit('log', entry);
+    });
     this.authStorage = new AuthStorage(options.authDir);
-    this.recipientResolver = new RecipientResolver();
     this.sessionManager = new SessionManager();
     this.reconnectionManager = new ReconnectionManager(options.reconnectionPolicy);
+    this.resolver = new RecipientResolver();
     this.mediaService = new MediaService();
-
     this.deliveryTracker = new DeliveryTracker(
       options.outboundStore,
-      options.providerMessageStore,
-      this.recipientResolver,
-      this.observability
+      this.resolver,
+      (receipt) => this.emit('message.status', receipt)
     );
-    this.deliveryTracker.onStatusUpdate((receipt) => {
-      this.emit('message.status', receipt);
-    });
-
-    this.connectionManager = new ConnectionManager(
-      this.authStorage,
-      this.sessionManager,
-      this.reconnectionManager,
-      this.deliveryTracker,
-      this.observability,
-      {
-        ...options.connectionOptions,
-        onStateChange: (snapshot) => {
-          this.emit('instance.state', snapshot);
-        }
-      }
-    );
-
     this.eventProcessor = new EventProcessor(
       this.sessionManager,
-      this.connectionManager,
-      this.deliveryTracker,
-      this.recipientResolver,
+      this.resolver,
       this.mediaService,
-      this.observability,
-      {
-        onInboundMessage: (inbound) => this.emit('message.inbound', inbound),
-        onLidMapped: (mapping) => this.emit('lid.mapped', mapping)
-      }
+      this.deliveryTracker,
+      options.providerMessageStore,
+      this.observability
     );
-
-    this.connectionManager.setEventProcessor(this.eventProcessor);
-
+    this.connectionManager = new ConnectionManager({
+      authStorage: this.authStorage,
+      sessionManager: this.sessionManager,
+      reconnectionManager: this.reconnectionManager,
+      eventProcessor: this.eventProcessor,
+      providerMessageStore: options.providerMessageStore,
+      observability: this.observability,
+      socketFactory: options.connectionOptions?.socketFactory,
+      knownInstanceIdsProvider: options.connectionOptions?.knownInstanceIdsProvider,
+      qrTtlMs: options.connectionOptions?.qrTtlMs,
+      pairingReadinessTimeoutMs: options.connectionOptions?.pairingReadinessTimeoutMs,
+      onStateChange: (snapshot) => this.emit('instance.state', snapshot),
+      onInboundMessage: (inbound) => this.emit('message.inbound', inbound),
+      onLidMapped: (mapping) => this.emit('lid.mapped', mapping)
+    });
     this.messageService = new MessageService(
       this.connectionManager,
-      this.sessionManager,
-      this.recipientResolver,
+      this.resolver,
       this.mediaService,
       this.deliveryTracker,
       options.outboundStore,
+      options.providerMessageStore,
       this.observability
     );
   }
 
-  async start(): Promise<void> {
-    const recovered = await this.connectionManager.recoverPersistedSessions();
-    if (recovered.length > 0) {
-      this.observability.log(
-        'info',
-        'provider',
-        `Recuperação automática iniciada para ${recovered.length} sessão(ões) persistida(s)`
-      );
-    }
+  override on<K extends keyof WhatsAppProviderEventMap>(
+    event: K,
+    listener: (payload: WhatsAppProviderEventMap[K]) => void
+  ): this {
+    return super.on(event, listener);
   }
 
-  async stop(): Promise<void> {
-    await this.connectionManager.shutdownAll();
+  override off<K extends keyof WhatsAppProviderEventMap>(
+    event: K,
+    listener: (payload: WhatsAppProviderEventMap[K]) => void
+  ): this {
+    return super.off(event, listener);
+  }
+
+  start(): Promise<void> {
+    return this.connectionManager.start();
+  }
+
+  stop(): Promise<void> {
+    return this.connectionManager.stop();
   }
 
   connect(instanceId: string): Promise<ConnectionAttemptResult> {
@@ -127,7 +129,7 @@ export class WhatsAppProvider extends EventEmitter implements IWhatsAppProvider 
     return this.connectionManager.requestPairingCode(instanceId, phoneNumber);
   }
 
-  disconnect(instanceId: string): Promise<InstanceStateSnapshot> {
+  disconnect(instanceId: string): Promise<void> {
     return this.connectionManager.disconnect(instanceId);
   }
 
@@ -135,53 +137,32 @@ export class WhatsAppProvider extends EventEmitter implements IWhatsAppProvider 
     return this.connectionManager.restart(instanceId);
   }
 
-  removeInstance(instanceId: string): Promise<void> {
-    return this.connectionManager.removeInstance(instanceId);
+  async removeInstance(instanceId: string): Promise<void> {
+    await this.connectionManager.removeInstance(instanceId);
+    this.resolver.clearInstance(instanceId);
   }
 
-  sendMessage(input: WhatsAppOutboundMessageInput): Promise<ChatMessage> {
+  sendMessage(input: WhatsAppOutboundMessageInput): Promise<WhatsAppSendResult> {
     return this.messageService.sendMessage(input);
   }
 
   getInstanceState(instanceId: string): InstanceStateSnapshot {
-    return this.connectionManager.getState(instanceId);
+    return this.connectionManager.getInstanceState(instanceId);
   }
 
   getAllInstanceStates(): InstanceStateSnapshot[] {
-    return this.connectionManager.getAllStates();
+    return this.connectionManager.getAllInstanceStates();
   }
 
   getActiveSessionCount(): number {
-    return this.sessionManager.getActiveCount();
-  }
-
-  isConnected(instanceId: string): boolean {
-    return this.connectionManager.getState(instanceId).status === 'connected';
+    return this.connectionManager.getDiagnostics().activeSockets;
   }
 
   getDiagnostics(): WhatsAppDiagnosticsSummary {
-    return {
-      providers: ['baileys'],
-      activeSockets: this.sessionManager.getActiveCount(),
-      connectedInstances: this.sessionManager.getConnectedCount(),
-      reconnectPendingCount: this.reconnectionManager.getPendingCount(),
-      metrics: { ...this.observability.metrics }
-    };
+    return this.connectionManager.getDiagnostics();
   }
 
-  override on<K extends keyof WhatsAppProviderEventMap>(
-    event: K,
-    listener: (payload: WhatsAppProviderEventMap[K]) => void
-  ): this;
-  override on(event: string | symbol, listener: (...args: any[]) => void): this {
-    return super.on(event, listener);
-  }
-
-  override off<K extends keyof WhatsAppProviderEventMap>(
-    event: K,
-    listener: (payload: WhatsAppProviderEventMap[K]) => void
-  ): this;
-  override off(event: string | symbol, listener: (...args: any[]) => void): this {
-    return super.off(event, listener);
+  isConnected(instanceId: string): boolean {
+    return this.connectionManager.isConnected(instanceId);
   }
 }

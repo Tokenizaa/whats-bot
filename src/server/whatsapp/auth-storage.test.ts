@@ -1,96 +1,116 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  AuthStorage,
-  CorruptAuthStateError,
-  InvalidInstanceIdError
-} from './auth-storage';
+import { afterEach, describe, it } from 'node:test';
+import { AuthStorage, CorruptAuthStateError, InvalidInstanceIdError } from './auth-storage';
+import { createBaileysLogger, WhatsAppObservability } from './observability';
 
-function makeTempDir(t: test.TestContext): string {
+const tempDirs: string[] = [];
+
+function createTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-auth-test-'));
-  t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  tempDirs.push(dir);
   return dir;
 }
 
-test('AuthStorage: initializes SQLite auth, persists creds across restarts, and keeps instances isolated', async (t) => {
-  const baseDir = makeTempDir(t);
-  const storage = new AuthStorage(baseDir);
-
-  const sessionA = await storage.openSession('inst-alpha');
-  assert.equal(storage.hasRegisteredSession('inst-alpha'), false);
-
-  sessionA.state.creds.me = { id: '5511999998888:1@s.whatsapp.net', name: 'Alpha' };
-  sessionA.state.creds.registered = true;
-  await sessionA.saveCreds();
-
-  // Serialized Signal key writes including Baileys v7 message-secret
-  await Promise.all([
-    sessionA.state.keys.set({
-      'pre-key': { '1': { private: Buffer.from('priv1'), public: Buffer.from('pub1') } } as any
-    }),
-    sessionA.state.keys.set({
-      'message-secret': { 'msg-1': Buffer.from('secret-32-bytes-placeholder-0001') } as any
-    })
-  ]);
-
-  await sessionA.close();
-
-  const sessionB = await storage.openSession('inst-beta');
-  assert.equal(sessionB.state.creds.me, undefined);
-  await sessionB.close();
-
-  // Reopen with a new AuthStorage instance simulating server reboot
-  const reopenedStorage = new AuthStorage(baseDir);
-  assert.equal(reopenedStorage.hasRegisteredSession('inst-alpha'), true);
-  assert.equal(reopenedStorage.hasRegisteredSession('inst-beta'), false);
-  assert.deepEqual(reopenedStorage.listPersistedInstanceIds(), ['inst-alpha']);
-
-  const reopenedA = await reopenedStorage.openSession('inst-alpha');
-  assert.equal(reopenedA.state.creds.me?.id, '5511999998888:1@s.whatsapp.net');
-  assert.equal(reopenedA.state.creds.registered, true);
-  const loadedSecrets = await reopenedA.state.keys.get('message-secret', ['msg-1']);
-  assert.ok(loadedSecrets['msg-1'], 'message-secret Signal key should survive restart');
-  await reopenedA.close();
-
-  // Clearing inst-alpha does not disturb inst-beta directory
-  await reopenedStorage.clearAuthState('inst-alpha');
-  assert.equal(fs.existsSync(reopenedStorage.resolveInstanceDir('inst-alpha')), false);
-  assert.equal(fs.existsSync(reopenedStorage.resolveInstanceDir('inst-beta')), true);
-  await reopenedStorage.closeAll();
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test('AuthStorage: rejects invalid instanceIds and path traversal attempts', (t) => {
-  const baseDir = makeTempDir(t);
-  const storage = new AuthStorage(baseDir);
+describe('AuthStorage (Baileys SQLite auth)', () => {
+  it('rejeita identificadores com path traversal ou caracteres inseguros', () => {
+    const storage = new AuthStorage(createTempDir());
+    assert.throws(() => storage.getAuthDbPath('../evil'), InvalidInstanceIdError);
+    assert.throws(() => storage.getAuthDbPath('a/b'), InvalidInstanceIdError);
+    assert.throws(() => storage.getAuthDbPath('x'), InvalidInstanceIdError);
+    assert.doesNotThrow(() => storage.getAuthDbPath('inst_vendas-01'));
+  });
 
-  assert.throws(() => storage.resolveInstanceDir('../escape'), InvalidInstanceIdError);
-  assert.throws(() => storage.resolveInstanceDir('foo/bar'), InvalidInstanceIdError);
-  assert.throws(() => storage.resolveInstanceDir('a'), InvalidInstanceIdError);
-  assert.throws(() => storage.resolveInstanceDir('..'), InvalidInstanceIdError);
-});
+  it('persiste creds e chaves Signal message-secret entre reaberturas isoladas por instância', async () => {
+    const baseDir = createTempDir();
+    const storage = new AuthStorage(baseDir);
+    const logger = createBaileysLogger(new WhatsAppObservability(), 'inst-alpha');
 
-test('AuthStorage: detects corrupted auth JSON and throws CorruptAuthStateError without deleting data', async (t) => {
-  const baseDir = makeTempDir(t);
-  const storage = new AuthStorage(baseDir);
+    const handle = await storage.openInstanceAuth('inst-alpha', logger);
+    assert.equal(storage.hasRegisteredSession('inst-alpha'), false);
 
-  const session = await storage.openSession('inst-corrupt');
-  session.state.creds.me = { id: '5511988887777@s.whatsapp.net', name: 'CorruptCheck' };
-  session.state.creds.registered = true;
-  await session.saveCreds();
-  const dbPath = session.dbPath;
-  await session.close();
+    // Simula creds temporárias durante requestPairingCode (registered === false)
+    handle.state.creds.me = { id: '5511999998888@s.whatsapp.net', name: '~' };
+    handle.state.creds.registered = false;
+    await handle.saveCreds();
+    assert.equal(storage.hasRegisteredSession('inst-alpha'), false);
 
-  // Inject malformed JSON directly into creds row
-  const rawDb = new DatabaseSync(dbPath);
-  rawDb.prepare("UPDATE creds SET value = '{not-valid-json' WHERE key = '__creds__'").run();
-  rawDb.close();
+    // Simula conclusão real de registro e gravação de message-secret
+    handle.state.creds.registered = true;
+    handle.state.creds.me = { id: '5511999998888:1@s.whatsapp.net', name: 'Comercial' };
+    await handle.saveCreds();
 
-  await assert.rejects(() => storage.openSession('inst-corrupt'), CorruptAuthStateError);
-  assert.equal(fs.existsSync(dbPath), true, 'corrupted SQLite file must not be silently wiped');
+    const secretBytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    await handle.state.keys.set({
+      'message-secret': {
+        'msg-secret-1': { secret: secretBytes, timestampS: 1700000000 }
+      }
+    });
+    await handle.close();
+
+    assert.equal(storage.hasRegisteredSession('inst-alpha'), true);
+    assert.equal(storage.hasRegisteredSession('inst-beta'), false);
+    assert.deepEqual(storage.listStoredInstanceIds(), ['inst-alpha']);
+
+    const reopened = await storage.openInstanceAuth('inst-alpha', logger);
+    try {
+      assert.equal(reopened.state.creds.registered, true);
+      assert.equal(reopened.state.creds.me?.id, '5511999998888:1@s.whatsapp.net');
+      const loadedSecrets = await reopened.state.keys.get('message-secret', ['msg-secret-1']);
+      assert.deepEqual(Array.from(loadedSecrets['msg-secret-1']?.secret ?? []), [1, 2, 3, 4, 5, 6]);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('detecta JSON corrompido sem apagar silenciosamente os arquivos de sessão', async () => {
+    const baseDir = createTempDir();
+    const storage = new AuthStorage(baseDir);
+    const logger = createBaileysLogger(new WhatsAppObservability(), 'inst-corrupt');
+
+    const handle = await storage.openInstanceAuth('inst-corrupt', logger);
+    await handle.saveCreds();
+    const dbPath = handle.dbPath;
+    await handle.close();
+
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.prepare("UPDATE creds SET value = '{invalid-json' WHERE key = '__creds__'").run();
+    rawDb.close();
+
+    assert.throws(() => storage.probeStoredAuthIntegrity('inst-corrupt'), CorruptAuthStateError);
+    assert.equal(fs.existsSync(dbPath), true);
+  });
+
+  it('limpa credenciais apenas da instância solicitada em clearInstanceAuth', async () => {
+    const baseDir = createTempDir();
+    const storage = new AuthStorage(baseDir);
+    const loggerA = createBaileysLogger(new WhatsAppObservability(), 'inst-a');
+    const loggerB = createBaileysLogger(new WhatsAppObservability(), 'inst-b');
+
+    const a = await storage.openInstanceAuth('inst-a', loggerA);
+    a.state.creds.registered = true;
+    a.state.creds.me = { id: '5511111111111@s.whatsapp.net', name: 'A' };
+    await a.saveCreds();
+    await a.close();
+
+    const b = await storage.openInstanceAuth('inst-b', loggerB);
+    b.state.creds.registered = true;
+    b.state.creds.me = { id: '5511222222222@s.whatsapp.net', name: 'B' };
+    await b.saveCreds();
+    await b.close();
+
+    await storage.clearInstanceAuth('inst-a');
+    assert.equal(storage.hasRegisteredSession('inst-a'), false);
+    assert.equal(storage.hasRegisteredSession('inst-b'), true);
+  });
 });

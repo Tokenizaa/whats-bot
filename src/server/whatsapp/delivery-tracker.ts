@@ -1,367 +1,324 @@
-import {
-  WAMessageStatus,
-  type MessageUserReceiptUpdate,
-  type WAMessageKey,
-  type WAMessageUpdate,
-  type proto
-} from '@whiskeysockets/baileys';
+import { proto, type MessageUserReceiptUpdate, type WAMessageUpdate } from '@whiskeysockets/baileys';
 import type { ChatMessage, MessageStatus } from '../../types';
 import type { RecipientResolver } from './recipient-resolver';
-import type { WhatsAppObservability } from './observability';
-import type {
-  DeliveryReceiptEvent,
-  OutboundMessageRecordStore,
-  ProviderMessagePersistence
-} from './types';
+import type { DeliveryReceiptEvent, OutboundMessageRecordStore } from './types';
 
 const STATUS_RANK: Record<MessageStatus, number> = {
-  pending: 1,
-  sending: 2,
-  delivery_unknown: 2.5,
-  failed: 2.5,
+  pending: 0,
+  sending: 1,
+  failed: 1,
+  delivery_unknown: 2,
   sent: 3,
   delivered: 4,
   read: 5
 };
 
-interface BufferedReceipt {
-  status: MessageStatus;
-  providerJid?: string;
-  timestamp: string;
-  error?: string;
-  expiresAt: number;
-}
+const MAX_BUFFERED_RECEIPTS = 500;
 
-export function mapBaileysStatusToMessageStatus(waStatus: number | null | undefined): MessageStatus | null {
-  switch (waStatus) {
-    case WAMessageStatus.ERROR:
-      return 'failed';
-    case WAMessageStatus.PENDING:
-      return 'sending';
-    case WAMessageStatus.SERVER_ACK:
-      return 'sent';
-    case WAMessageStatus.DELIVERY_ACK:
-      return 'delivered';
-    case WAMessageStatus.READ:
-    case WAMessageStatus.PLAYED:
-      return 'read';
-    default:
-      return null;
-  }
-}
-
-export function shouldTransitionMessageStatus(current: MessageStatus, next: MessageStatus): boolean {
+export function shouldTransitionMessageStatus(
+  current: MessageStatus,
+  next: MessageStatus
+): boolean {
   if (current === next) return false;
 
   if (next === 'failed') {
-    return current === 'pending' || current === 'sending' || current === 'delivery_unknown' || current === 'sent';
+    return current === 'pending' || current === 'sending' || current === 'delivery_unknown';
   }
 
   if (next === 'delivery_unknown') {
     return current === 'pending' || current === 'sending';
   }
 
+  if (current === 'failed') {
+    // Allow authentic socket ack/receipt updates if message was somehow delivered despite local error.
+    return STATUS_RANK[next] >= STATUS_RANK.sent;
+  }
+
   return STATUS_RANK[next] > STATUS_RANK[current];
 }
 
+export function mapBaileysStatusToMessageStatus(
+  rawStatus: proto.WebMessageInfo.Status | number | null | undefined
+): MessageStatus | null {
+  switch (rawStatus) {
+    case proto.WebMessageInfo.Status.ERROR:
+      return 'failed';
+    case proto.WebMessageInfo.Status.PENDING:
+      return 'sending';
+    case proto.WebMessageInfo.Status.SERVER_ACK:
+      return 'sent';
+    case proto.WebMessageInfo.Status.DELIVERY_ACK:
+      return 'delivered';
+    case proto.WebMessageInfo.Status.READ:
+    case proto.WebMessageInfo.Status.PLAYED:
+      return 'read';
+    default:
+      return null;
+  }
+}
+
+interface BufferedReceiptEntry {
+  status: MessageStatus;
+  remoteJid?: string;
+  deliveredAt?: string;
+  readAt?: string;
+  createdAt: number;
+}
+
 export class DeliveryTracker {
-  private readonly pendingReceipts = new Map<string, BufferedReceipt>();
-  private readonly receiptListeners = new Set<(event: DeliveryReceiptEvent) => void>();
+  private readonly earlyReceipts = new Map<string, BufferedReceiptEntry>();
 
   constructor(
-    private readonly outboundStore: OutboundMessageRecordStore,
-    private readonly providerMessageStore: ProviderMessagePersistence,
-    private readonly recipientResolver: RecipientResolver,
-    private readonly observability: WhatsAppObservability
+    private readonly store: OutboundMessageRecordStore,
+    private readonly resolver: RecipientResolver,
+    private readonly onReceipt: (event: DeliveryReceiptEvent) => void
   ) {}
 
-  onStatusUpdate(listener: (event: DeliveryReceiptEvent) => void): () => void {
-    this.receiptListeners.add(listener);
-    return () => this.receiptListeners.delete(listener);
-  }
-
-  private emitStatusUpdate(event: DeliveryReceiptEvent): void {
-    for (const listener of this.receiptListeners) {
-      listener(event);
-    }
-  }
-
   private bufferKey(instanceId: string, providerMessageId: string): string {
-    return `${instanceId}:${providerMessageId}`;
+    return `${instanceId}::${providerMessageId}`;
   }
 
-  private sweepExpiredBuffers(): void {
-    const now = Date.now();
-    for (const [key, entry] of this.pendingReceipts.entries()) {
-      if (entry.expiresAt <= now) {
-        this.pendingReceipts.delete(key);
-      }
-    }
-  }
-
-  async markSending(localMessageId: string): Promise<ChatMessage | null> {
-    return this.outboundStore.updateMessageById(localMessageId, { status: 'sending' });
-  }
-
-  async confirmSent(params: {
-    localMessageId: string;
-    instanceId: string;
-    providerMessageId: string;
-    providerJid: string;
-    rawMessage?: proto.IMessage | null;
-    campaignId?: string;
-  }): Promise<ChatMessage | null> {
-    const { localMessageId, instanceId, providerMessageId, providerJid, rawMessage, campaignId } = params;
-
-    if (rawMessage) {
-      await this.providerMessageStore.saveProviderMessage({
-        instanceId,
-        providerMessageId,
-        remoteJid: providerJid,
-        fromMe: true,
-        rawMessage
+  private storeEarlyReceipt(
+    instanceId: string,
+    providerMessageId: string,
+    entry: BufferedReceiptEntry
+  ): void {
+    const key = this.bufferKey(instanceId, providerMessageId);
+    const existing = this.earlyReceipts.get(key);
+    if (!existing || shouldTransitionMessageStatus(existing.status, entry.status)) {
+      this.earlyReceipts.set(key, {
+        status: entry.status,
+        remoteJid: entry.remoteJid ?? existing?.remoteJid,
+        deliveredAt: entry.deliveredAt ?? existing?.deliveredAt,
+        readAt: entry.readAt ?? existing?.readAt,
+        createdAt: Date.now()
       });
     }
 
-    const updated = await this.outboundStore.updateMessageById(localMessageId, {
-      status: 'sent',
-      providerMessageId,
-      providerJid,
-      deliveryError: undefined
-    });
-
-    this.observability.metrics.totalMessagesSent++;
-
-    // Replay any early receipt that arrived while sendMessage was still returning
-    this.sweepExpiredBuffers();
-    const key = this.bufferKey(instanceId, providerMessageId);
-    const buffered = this.pendingReceipts.get(key);
-    if (buffered) {
-      this.pendingReceipts.delete(key);
-      if (
-        updated &&
-        (!buffered.providerJid ||
-          !updated.providerJid ||
-          this.recipientResolver.areEquivalent(updated.providerJid, buffered.providerJid)) &&
-        shouldTransitionMessageStatus(updated.status, buffered.status)
-      ) {
-        const reconciled = await this.applyStatusToRecord(updated, buffered.status, buffered.timestamp, buffered.error);
-        return reconciled;
+    if (this.earlyReceipts.size > MAX_BUFFERED_RECEIPTS) {
+      const oldestKey = this.earlyReceipts.keys().next().value;
+      if (oldestKey) {
+        this.earlyReceipts.delete(oldestKey);
       }
     }
-
-    this.emitStatusUpdate({
-      instanceId,
-      localMessageId,
-      providerMessageId,
-      providerJid,
-      status: updated?.status || 'sent',
-      timestamp: new Date().toISOString(),
-      campaignId: updated?.campaignId || campaignId
-    });
-
-    return updated;
   }
 
-  async markPreSendFailed(params: {
-    localMessageId: string;
+  confirmSent(params: {
     instanceId: string;
+    messageId: string;
+    providerMessageId: string;
     providerJid: string;
-    error: string;
-    campaignId?: string;
-  }): Promise<ChatMessage | null> {
-    const { localMessageId, instanceId, providerJid, error, campaignId } = params;
-    this.observability.metrics.totalMessagesFailed++;
-    const updated = await this.outboundStore.updateMessageById(localMessageId, {
-      status: 'failed',
-      providerJid,
-      deliveryError: error
+  }): ChatMessage | null {
+    const key = this.bufferKey(params.instanceId, params.providerMessageId);
+    const buffered = this.earlyReceipts.get(key);
+    this.earlyReceipts.delete(key);
+
+    let targetStatus: MessageStatus = 'sent';
+    let deliveredAt: string | undefined;
+    let readAt: string | undefined;
+
+    if (buffered && shouldTransitionMessageStatus('sent', buffered.status)) {
+      targetStatus = buffered.status;
+      deliveredAt = buffered.deliveredAt;
+      readAt = buffered.readAt;
+    }
+
+    const updated = this.store.updateMessageById(params.messageId, {
+      providerMessageId: params.providerMessageId,
+      providerJid: params.providerJid,
+      status: targetStatus,
+      ...(deliveredAt ? { deliveredAt } : {}),
+      ...(readAt ? { readAt } : {})
     });
 
-    this.emitStatusUpdate({
-      instanceId,
-      localMessageId,
-      providerMessageId: updated?.providerMessageId || '',
-      providerJid,
-      status: 'failed',
-      timestamp: new Date().toISOString(),
-      error,
-      campaignId: updated?.campaignId || campaignId
-    });
+    if (updated) {
+      this.onReceipt({
+        instanceId: params.instanceId,
+        messageId: updated.id,
+        providerMessageId: params.providerMessageId,
+        providerJid: params.providerJid,
+        status: updated.status,
+        deliveredAt: updated.deliveredAt,
+        readAt: updated.readAt,
+        campaignId: updated.campaignId
+      });
+    }
 
     return updated;
   }
 
-  async markDeliveryUnknown(params: {
-    localMessageId: string;
+  markDeliveryUnknown(params: {
     instanceId: string;
+    messageId: string;
     providerJid: string;
-    error: string;
-    campaignId?: string;
-  }): Promise<ChatMessage | null> {
-    const { localMessageId, instanceId, providerJid, error, campaignId } = params;
-    this.observability.metrics.totalMessagesDeliveryUnknown++;
-    const updated = await this.outboundStore.updateMessageById(localMessageId, {
+    reason: string;
+  }): ChatMessage | null {
+    const updated = this.store.updateMessageById(params.messageId, {
       status: 'delivery_unknown',
-      providerJid,
-      deliveryError: error
+      providerJid: params.providerJid,
+      deliveryError: params.reason
     });
 
-    this.emitStatusUpdate({
-      instanceId,
-      localMessageId,
-      providerMessageId: updated?.providerMessageId || '',
-      providerJid,
-      status: 'delivery_unknown',
-      timestamp: new Date().toISOString(),
-      error,
-      campaignId: updated?.campaignId || campaignId
-    });
+    if (updated) {
+      this.onReceipt({
+        instanceId: params.instanceId,
+        messageId: updated.id,
+        providerJid: params.providerJid,
+        status: updated.status,
+        deliveryError: params.reason,
+        campaignId: updated.campaignId
+      });
+    }
 
     return updated;
   }
 
-  async handleMessagesUpdate(instanceId: string, updates: WAMessageUpdate[]): Promise<void> {
+  markFailed(params: {
+    instanceId: string;
+    messageId: string;
+    providerJid: string;
+    reason: string;
+  }): ChatMessage | null {
+    const updated = this.store.updateMessageById(params.messageId, {
+      status: 'failed',
+      providerJid: params.providerJid,
+      deliveryError: params.reason
+    });
+
+    if (updated) {
+      this.onReceipt({
+        instanceId: params.instanceId,
+        messageId: updated.id,
+        providerJid: params.providerJid,
+        status: updated.status,
+        deliveryError: params.reason,
+        campaignId: updated.campaignId
+      });
+    }
+
+    return updated;
+  }
+
+  handleMessageUpdates(instanceId: string, updates: WAMessageUpdate[]): void {
     for (const item of updates) {
       const providerMessageId = item.key?.id;
       if (!providerMessageId) continue;
+      if (item.key?.fromMe === false) continue;
 
       const mappedStatus = mapBaileysStatusToMessageStatus(item.update?.status);
       if (!mappedStatus) continue;
 
-      await this.reconcileReceipt({
+      const now = new Date().toISOString();
+      this.applyStatusTransition({
         instanceId,
         providerMessageId,
-        providerJid: item.key?.remoteJid || undefined,
-        status: mappedStatus,
-        timestamp: new Date().toISOString()
+        remoteJid: item.key.remoteJid ?? undefined,
+        nextStatus: mappedStatus,
+        deliveredAt: mappedStatus === 'delivered' || mappedStatus === 'read' ? now : undefined,
+        readAt: mappedStatus === 'read' ? now : undefined
       });
     }
   }
 
-  async handleReceiptUpdates(instanceId: string, updates: MessageUserReceiptUpdate[]): Promise<void> {
-    for (const item of updates) {
+  handleReceiptUpdates(instanceId: string, receipts: MessageUserReceiptUpdate[]): void {
+    for (const item of receipts) {
       const providerMessageId = item.key?.id;
       if (!providerMessageId) continue;
 
       const receipt = item.receipt;
-      let status: MessageStatus | null = null;
-      let timestampMs: number | undefined;
+      const readTs = receipt.readTimestamp ?? receipt.playedTimestamp;
+      const deliveryTs = receipt.receiptTimestamp;
 
-      if (receipt.playedTimestamp || receipt.readTimestamp) {
-        status = 'read';
-        timestampMs = Number(receipt.readTimestamp || receipt.playedTimestamp) * 1000;
-      } else if (receipt.receiptTimestamp) {
-        status = 'delivered';
-        timestampMs = Number(receipt.receiptTimestamp) * 1000;
+      let nextStatus: MessageStatus | null = null;
+      if (readTs) {
+        nextStatus = 'read';
+      } else if (deliveryTs) {
+        nextStatus = 'delivered';
       }
 
-      if (!status) continue;
+      if (!nextStatus) continue;
 
-      const isoTimestamp =
-        timestampMs && Number.isFinite(timestampMs) && timestampMs > 0
-          ? new Date(timestampMs).toISOString()
-          : new Date().toISOString();
+      const deliveredAt = deliveryTs
+        ? new Date(Number(deliveryTs) * 1000).toISOString()
+        : nextStatus === 'read'
+          ? new Date().toISOString()
+          : undefined;
+      const readAt = readTs ? new Date(Number(readTs) * 1000).toISOString() : undefined;
 
-      await this.reconcileReceipt({
+      this.applyStatusTransition({
         instanceId,
         providerMessageId,
-        providerJid: item.key?.remoteJid || receipt.userJid || undefined,
-        status,
-        timestamp: isoTimestamp
+        remoteJid: item.key.remoteJid ?? undefined,
+        nextStatus,
+        deliveredAt,
+        readAt
       });
     }
   }
 
-  private async reconcileReceipt(params: {
+  private applyStatusTransition(params: {
     instanceId: string;
     providerMessageId: string;
-    providerJid?: string;
-    status: MessageStatus;
-    timestamp: string;
-    error?: string;
-  }): Promise<void> {
-    const { instanceId, providerMessageId, providerJid, status, timestamp, error } = params;
-    this.observability.metrics.totalReceiptsProcessed++;
-
-    const equivalentJids = providerJid
-      ? this.recipientResolver.getEquivalentJids(providerJid)
+    remoteJid?: string;
+    nextStatus: MessageStatus;
+    deliveredAt?: string;
+    readAt?: string;
+  }): void {
+    const alternativeJids = params.remoteJid
+      ? this.resolver.getEquivalentJids(params.instanceId, params.remoteJid)
       : undefined;
 
-    const record = await this.outboundStore.findMessageByProviderKey({
-      instanceId,
-      providerMessageId,
-      equivalentJids
+    const existing = this.store.findMessageByProviderKey({
+      instanceId: params.instanceId,
+      providerMessageId: params.providerMessageId,
+      providerJid: params.remoteJid,
+      alternativeJids
     });
 
-    if (!record) {
-      this.sweepExpiredBuffers();
-      const key = this.bufferKey(instanceId, providerMessageId);
-      const prev = this.pendingReceipts.get(key);
-      if (!prev || STATUS_RANK[status] > STATUS_RANK[prev.status]) {
-        this.pendingReceipts.set(key, {
-          status,
-          providerJid,
-          timestamp,
-          error,
-          expiresAt: Date.now() + 60_000
-        });
-      }
+    if (!existing) {
+      this.storeEarlyReceipt(params.instanceId, params.providerMessageId, {
+        status: params.nextStatus,
+        remoteJid: params.remoteJid,
+        deliveredAt: params.deliveredAt,
+        readAt: params.readAt,
+        createdAt: Date.now()
+      });
       return;
     }
 
-    if (!shouldTransitionMessageStatus(record.status, status)) {
+    if (!shouldTransitionMessageStatus(existing.status, params.nextStatus)) {
       return;
     }
 
-    await this.applyStatusToRecord(record, status, timestamp, error);
-  }
-
-  private async applyStatusToRecord(
-    record: ChatMessage,
-    nextStatus: MessageStatus,
-    timestamp: string,
-    error?: string
-  ): Promise<ChatMessage | null> {
-    const updates: Partial<ChatMessage> = { status: nextStatus };
-    if (nextStatus === 'delivered' && !record.deliveredAt) {
-      updates.deliveredAt = timestamp;
+    const updates: Partial<ChatMessage> = {
+      status: params.nextStatus
+    };
+    if (params.deliveredAt && !existing.deliveredAt) {
+      updates.deliveredAt = params.deliveredAt;
     }
-    if (nextStatus === 'read') {
-      if (!record.deliveredAt) updates.deliveredAt = timestamp;
-      if (!record.readAt) updates.readAt = timestamp;
-    }
-    if (nextStatus === 'failed' && error) {
-      updates.deliveryError = error;
+    if (params.readAt && !existing.readAt) {
+      updates.readAt = params.readAt;
     }
 
-    const updated = await this.outboundStore.updateMessageById(record.id, updates);
-
-    this.emitStatusUpdate({
-      instanceId: record.instanceId,
-      localMessageId: record.id,
-      providerMessageId: record.providerMessageId || '',
-      providerJid: record.providerJid,
-      status: nextStatus,
-      timestamp,
-      error,
-      campaignId: record.campaignId
+    const updated = this.store.updateMessageByProviderKey({
+      instanceId: params.instanceId,
+      providerMessageId: params.providerMessageId,
+      providerJid: params.remoteJid,
+      alternativeJids,
+      updates
     });
 
-    return updated;
-  }
-
-  async saveInboundRawMessage(params: {
-    instanceId: string;
-    providerMessageId: string;
-    remoteJid: string;
-    fromMe: boolean;
-    rawMessage: proto.IMessage;
-  }): Promise<void> {
-    await this.providerMessageStore.saveProviderMessage(params);
-  }
-
-  async getMessage(instanceId: string, key: WAMessageKey): Promise<proto.IMessage | undefined> {
-    return this.providerMessageStore.getProviderMessage(instanceId, key);
+    if (updated) {
+      this.onReceipt({
+        instanceId: params.instanceId,
+        messageId: updated.id,
+        providerMessageId: params.providerMessageId,
+        providerJid: updated.providerJid || params.remoteJid,
+        status: updated.status,
+        deliveredAt: updated.deliveredAt,
+        readAt: updated.readAt,
+        campaignId: updated.campaignId
+      });
+    }
   }
 }

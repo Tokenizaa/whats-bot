@@ -2,290 +2,303 @@ import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  BufferJSON,
   makeCacheableSignalKeyStore,
   useSqliteAuthState,
   type AuthenticationState,
+  type SignalDataSet,
+  type SignalDataTypeMap,
   type SignalKeyStore
 } from '@whiskeysockets/baileys';
-import { detectPlatformEnvironment, resolvePersistentStorageDir } from '../sqlite-bootstrap';
 import type { BaileysLogger } from './types';
 
 const INSTANCE_ID_PATTERN = /^[a-zA-Z0-9_-]{2,80}$/;
 
-export class CorruptAuthStateError extends Error {
-  public readonly code = 'CORRUPT_AUTH_STATE';
-  constructor(instanceId: string, cause?: unknown) {
-    const reason = cause instanceof Error ? cause.message : String(cause || 'erro desconhecido');
-    super(`Estado de autenticação corrompido para instância "${instanceId}": ${reason}`);
-    this.name = 'CorruptAuthStateError';
-  }
-}
-
 export class InvalidInstanceIdError extends Error {
-  public readonly code = 'INVALID_INSTANCE_ID';
   constructor(instanceId: string) {
-    super(`Identificador de instância inválido para armazenamento: "${instanceId}"`);
+    super(`Identificador de instância inválido ou inseguro: "${instanceId}".`);
     this.name = 'InvalidInstanceIdError';
   }
 }
 
-class AsyncWriteQueue {
-  private tail: Promise<void> = Promise.resolve();
-
-  enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.tail.then(fn, fn);
-    this.tail = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
+export class CorruptAuthStateError extends Error {
+  constructor(instanceId: string, reason: string) {
+    super(`Estado de autenticação corrompido para "${instanceId}": ${reason}`);
+    this.name = 'CorruptAuthStateError';
   }
 }
 
-export interface OpenedAuthSession {
+export interface InstanceAuthHandle {
   instanceId: string;
   dbPath: string;
   state: AuthenticationState;
-  socketAuthState: AuthenticationState;
   saveCreds: () => Promise<void>;
   close: () => Promise<void>;
 }
 
+class AsyncWriteQueue {
+  private chain: Promise<void> = Promise.resolve();
+
+  enqueue<T>(task: () => Promise<T> | T): Promise<T> {
+    const next = this.chain.then(() => task(), () => task());
+    this.chain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  drain(): Promise<void> {
+    return this.chain;
+  }
+}
+
 export class AuthStorage {
   private readonly baseDir: string;
-  private readonly writeQueues = new Map<string, AsyncWriteQueue>();
-  private readonly activeHandles = new Map<string, OpenedAuthSession>();
 
-  constructor(customBaseDir?: string) {
-    if (customBaseDir) {
-      const resolved = path.resolve(customBaseDir);
-      fs.mkdirSync(resolved, { recursive: true, mode: 0o755 });
-      this.baseDir = resolved;
-    } else {
-      const defaultDataDir = path.resolve(process.cwd(), 'data');
-      const env = detectPlatformEnvironment(defaultDataDir);
-      const storageRoot = resolvePersistentStorageDir(defaultDataDir, env);
-      const sessionsDir = path.resolve(storageRoot, 'wa-sessions');
-      fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o755 });
-      this.baseDir = sessionsDir;
-    }
+  constructor(baseDir?: string) {
+    this.baseDir = path.resolve(
+      baseDir || process.env.WA_AUTH_DIR || path.join(process.cwd(), 'data', 'whatsapp-auth')
+    );
   }
 
   getBaseDir(): string {
     return this.baseDir;
   }
 
-  resolveInstanceDir(instanceId: string): string {
-    if (!INSTANCE_ID_PATTERN.test(instanceId)) {
+  validateInstanceId(instanceId: string): string {
+    if (
+      typeof instanceId !== 'string' ||
+      !INSTANCE_ID_PATTERN.test(instanceId) ||
+      instanceId.includes('..') ||
+      instanceId.includes('/') ||
+      instanceId.includes('\\')
+    ) {
+      throw new InvalidInstanceIdError(String(instanceId));
+    }
+    return instanceId;
+  }
+
+  getInstanceDir(instanceId: string): string {
+    const validId = this.validateInstanceId(instanceId);
+    const resolvedBase = path.resolve(this.baseDir);
+    const resolvedDir = path.resolve(resolvedBase, validId);
+    if (!resolvedDir.startsWith(`${resolvedBase}${path.sep}`)) {
       throw new InvalidInstanceIdError(instanceId);
     }
-    const baseResolved = path.resolve(this.baseDir);
-    const targetDir = path.resolve(baseResolved, instanceId);
-    if (!targetDir.startsWith(baseResolved + path.sep)) {
-      throw new InvalidInstanceIdError(instanceId);
+    return resolvedDir;
+  }
+
+  getAuthDbPath(instanceId: string): string {
+    return path.join(this.getInstanceDir(instanceId), 'auth.sqlite');
+  }
+
+  probeStoredAuthIntegrity(instanceId: string): void {
+    const dbPath = this.getAuthDbPath(instanceId);
+    if (!fs.existsSync(dbPath)) {
+      return;
     }
-    return targetDir;
-  }
 
-  resolveAuthDbPath(instanceId: string): string {
-    return path.join(this.resolveInstanceDir(instanceId), 'auth.sqlite');
-  }
-
-  private getWriteQueue(instanceId: string): AsyncWriteQueue {
-    let queue = this.writeQueues.get(instanceId);
-    if (!queue) {
-      queue = new AsyncWriteQueue();
-      this.writeQueues.set(instanceId, queue);
-    }
-    return queue;
-  }
-
-  private verifyExistingAuthIntegrity(instanceId: string, dbPath: string): void {
-    if (!fs.existsSync(dbPath)) return;
-
-    let probe: DatabaseSync | null = null;
+    let handle: DatabaseSync | undefined;
     try {
-      probe = new DatabaseSync(dbPath);
-      const tableCheck = probe
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='creds'")
-        .get() as { name?: string } | undefined;
+      handle = new DatabaseSync(dbPath, { readOnly: true });
+      const tables = handle
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('creds', 'signal_keys')")
+        .all() as Array<{ name: string }>;
 
-      if (tableCheck?.name === 'creds') {
-        const row = probe
-          .prepare("SELECT value FROM creds WHERE key = '__creds__'")
-          .get() as { value?: string } | undefined;
-        if (row && typeof row.value === 'string') {
-          JSON.parse(row.value, BufferJSON.reviver);
+      const names = new Set(tables.map((t) => t.name));
+      if (!names.has('creds') || !names.has('signal_keys')) {
+        throw new CorruptAuthStateError(instanceId, 'tabelas obrigatórias ausentes em auth.sqlite');
+      }
+
+      const credsRow = handle
+        .prepare("SELECT value FROM creds WHERE key = '__creds__'")
+        .get() as { value?: string } | undefined;
+
+      if (credsRow?.value !== undefined) {
+        try {
+          JSON.parse(credsRow.value);
+        } catch {
+          throw new CorruptAuthStateError(instanceId, 'JSON inválido na tabela creds');
         }
       }
 
-      const keyTableCheck = probe
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='signal_keys'")
-        .get() as { name?: string } | undefined;
-      if (keyTableCheck?.name === 'signal_keys') {
-        for (const row of probe.prepare('SELECT id, value FROM signal_keys LIMIT 25').iterate() as Iterable<{
-          id: string;
-          value: string;
-        }>) {
-          JSON.parse(row.value, BufferJSON.reviver);
+      const keyRows = handle
+        .prepare('SELECT type, id, value FROM signal_keys')
+        .all() as Array<{ type: string; id: string; value: string }>;
+
+      for (const row of keyRows) {
+        try {
+          JSON.parse(row.value);
+        } catch {
+          throw new CorruptAuthStateError(
+            instanceId,
+            `JSON inválido em signal_keys (${row.type}:${row.id})`
+          );
         }
       }
     } catch (err) {
-      throw new CorruptAuthStateError(instanceId, err);
+      if (err instanceof CorruptAuthStateError) {
+        throw err;
+      }
+      throw new CorruptAuthStateError(
+        instanceId,
+        err instanceof Error ? err.message : 'erro ao inspecionar auth.sqlite'
+      );
     } finally {
       try {
-        probe?.close();
+        handle?.close();
       } catch {
-        // ignore close failure on probe
+        // Ignore close failure on broken file.
       }
     }
   }
 
-  async openSession(instanceId: string, logger?: BaileysLogger): Promise<OpenedAuthSession> {
-    const existing = this.activeHandles.get(instanceId);
-    if (existing) {
-      await existing.close();
+  hasRegisteredSession(instanceId: string): boolean {
+    const dbPath = this.getAuthDbPath(instanceId);
+    if (!fs.existsSync(dbPath)) {
+      return false;
     }
 
-    const instanceDir = this.resolveInstanceDir(instanceId);
-    fs.mkdirSync(instanceDir, { recursive: true, mode: 0o755 });
-    const dbPath = this.resolveAuthDbPath(instanceId);
+    this.probeStoredAuthIntegrity(instanceId);
 
-    this.verifyExistingAuthIntegrity(instanceId, dbPath);
-
-    let sqliteAuth: Awaited<ReturnType<typeof useSqliteAuthState>>;
+    let handle: DatabaseSync | undefined;
     try {
-      sqliteAuth = await useSqliteAuthState({ dbPath });
-    } catch (err) {
-      throw new CorruptAuthStateError(instanceId, err);
-    }
+      handle = new DatabaseSync(dbPath, { readOnly: true });
+      const row = handle
+        .prepare("SELECT value FROM creds WHERE key = '__creds__'")
+        .get() as { value?: string } | undefined;
 
-    const queue = this.getWriteQueue(instanceId);
-    const wrappedKeys: SignalKeyStore = {
-      get: (type, ids) => sqliteAuth.state.keys.get(type, ids),
-      set: (data) => queue.enqueue(() => Promise.resolve(sqliteAuth.state.keys.set(data))),
-      clear: sqliteAuth.state.keys.clear
-        ? () => queue.enqueue(() => Promise.resolve(sqliteAuth.state.keys.clear!()))
+      if (!row?.value) {
+        return false;
+      }
+
+      const parsed = JSON.parse(row.value) as {
+        registered?: boolean;
+        me?: { id?: string };
+      };
+
+      // Baileys requestPairingCode() temporarily assigns creds.me while registered === false.
+      // Only consider a session registered once WhatsApp completed pairing/registration.
+      return Boolean(parsed?.registered === true && parsed?.me?.id);
+    } finally {
+      try {
+        handle?.close();
+      } catch {
+        // Ignore close failure.
+      }
+    }
+  }
+
+  async openInstanceAuth(
+    instanceId: string,
+    logger: BaileysLogger
+  ): Promise<InstanceAuthHandle> {
+    const validId = this.validateInstanceId(instanceId);
+    const instanceDir = this.getInstanceDir(validId);
+    fs.mkdirSync(instanceDir, { recursive: true });
+
+    const dbPath = this.getAuthDbPath(validId);
+    this.probeStoredAuthIntegrity(validId);
+
+    const rawAuth = await useSqliteAuthState({ dbPath });
+    const writeQueue = new AsyncWriteQueue();
+
+    const rawKeys = rawAuth.state.keys;
+    const serializedKeys: SignalKeyStore = {
+      get: <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) =>
+        writeQueue.enqueue(() => rawKeys.get(type, ids)),
+      set: (data: SignalDataSet) => writeQueue.enqueue(() => rawKeys.set(data)),
+      clear: rawKeys.clear
+        ? () => writeQueue.enqueue(() => rawKeys.clear!())
         : undefined,
-      list: sqliteAuth.state.keys.list
-        ? (type) => sqliteAuth.state.keys.list!(type)
+      list: rawKeys.list
+        ? async function* <T extends keyof SignalDataTypeMap>(type: T) {
+            const iterable = await writeQueue.enqueue(() => rawKeys.list!(type));
+            for await (const entry of iterable) {
+              yield entry;
+            }
+          }
         : undefined,
-      listIds: sqliteAuth.state.keys.listIds
-        ? (type) => sqliteAuth.state.keys.listIds!(type)
+      listIds: rawKeys.listIds
+        ? async function* <T extends keyof SignalDataTypeMap>(type: T) {
+            const iterable = await writeQueue.enqueue(() => rawKeys.listIds!(type));
+            for await (const id of iterable) {
+              yield id;
+            }
+          }
         : undefined
     };
 
-    const cachedKeys = makeCacheableSignalKeyStore(wrappedKeys, logger);
-    const socketAuthState: AuthenticationState = {
-      creds: sqliteAuth.state.creds,
+    const cachedKeys = makeCacheableSignalKeyStore(serializedKeys, logger);
+
+    const state: AuthenticationState = {
+      creds: rawAuth.state.creds,
       keys: cachedKeys
     };
 
     let closed = false;
-    const session: OpenedAuthSession = {
-      instanceId,
-      dbPath,
-      state: {
-        creds: sqliteAuth.state.creds,
-        keys: wrappedKeys
-      },
-      socketAuthState,
-      saveCreds: async () => {
+
+    const saveCreds = () =>
+      writeQueue.enqueue(async () => {
         if (closed) return;
-        await queue.enqueue(() => sqliteAuth.saveCreds());
-      },
-      close: async () => {
-        if (closed) return;
-        await queue.enqueue(async () => {
-          if (closed) return;
-          closed = true;
-          sqliteAuth.close();
-          if (this.activeHandles.get(instanceId) === session) {
-            this.activeHandles.delete(instanceId);
-          }
-        });
-      }
+        await rawAuth.saveCreds();
+      });
+
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await writeQueue.drain();
+      rawAuth.close();
     };
 
-    this.activeHandles.set(instanceId, session);
-    return session;
+    return {
+      instanceId: validId,
+      dbPath,
+      state,
+      saveCreds,
+      close
+    };
   }
 
-  hasRegisteredSession(instanceId: string): boolean {
-    let dbPath: string;
-    try {
-      dbPath = this.resolveAuthDbPath(instanceId);
-    } catch {
-      return false;
+  async clearInstanceAuth(instanceId: string): Promise<void> {
+    const instanceDir = this.getInstanceDir(instanceId);
+    const dbPath = this.getAuthDbPath(instanceId);
+    const files = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+
+    for (const file of files) {
+      if (fs.existsSync(file)) {
+        fs.rmSync(file, { force: true });
+      }
     }
 
-    if (!fs.existsSync(dbPath)) return false;
-
-    const active = this.activeHandles.get(instanceId);
-    if (active) {
-      return Boolean(active.state.creds.me?.id || active.state.creds.registered);
-    }
-
-    let probe: DatabaseSync | null = null;
-    try {
-      probe = new DatabaseSync(dbPath);
-      const tableCheck = probe
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='creds'")
-        .get() as { name?: string } | undefined;
-      if (tableCheck?.name !== 'creds') return false;
-
-      const row = probe
-        .prepare("SELECT value FROM creds WHERE key = '__creds__'")
-        .get() as { value?: string } | undefined;
-      if (!row?.value) return false;
-
-      const parsed = JSON.parse(row.value, BufferJSON.reviver) as {
-        me?: { id?: string };
-        registered?: boolean;
-      };
-      return Boolean(parsed?.me?.id || parsed?.registered);
-    } catch {
-      return false;
-    } finally {
-      try {
-        probe?.close();
-      } catch {
-        // ignore
+    if (fs.existsSync(instanceDir)) {
+      const remaining = fs.readdirSync(instanceDir);
+      if (remaining.length === 0) {
+        fs.rmdirSync(instanceDir);
       }
     }
   }
 
-  listPersistedInstanceIds(): string[] {
-    if (!fs.existsSync(this.baseDir)) return [];
+  listStoredInstanceIds(): string[] {
+    if (!fs.existsSync(this.baseDir)) {
+      return [];
+    }
+
     const entries = fs.readdirSync(this.baseDir, { withFileTypes: true });
     const ids: string[] = [];
+
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      if (!INSTANCE_ID_PATTERN.test(entry.name)) continue;
-      if (this.hasRegisteredSession(entry.name)) {
-        ids.push(entry.name);
+      try {
+        const validId = this.validateInstanceId(entry.name);
+        if (fs.existsSync(this.getAuthDbPath(validId))) {
+          ids.push(validId);
+        }
+      } catch {
+        // Skip invalid directories outside the strict instanceId pattern.
       }
     }
+
     return ids;
-  }
-
-  async clearAuthState(instanceId: string): Promise<void> {
-    const active = this.activeHandles.get(instanceId);
-    if (active) {
-      await active.close();
-    }
-    const queue = this.getWriteQueue(instanceId);
-    await queue.enqueue(async () => {
-      const instanceDir = this.resolveInstanceDir(instanceId);
-      if (fs.existsSync(instanceDir)) {
-        fs.rmSync(instanceDir, { recursive: true, force: true });
-      }
-    });
-  }
-
-  async closeAll(): Promise<void> {
-    const open = Array.from(this.activeHandles.values());
-    await Promise.all(open.map((handle) => handle.close().catch(() => undefined)));
   }
 }

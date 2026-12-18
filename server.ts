@@ -1,897 +1,561 @@
-import express from 'express';
-import path from 'path';
-import fs from 'fs';
-import crypto from 'crypto';
-import { db } from './src/server/db';
-import {
-  CrmOrchestrator,
-  createDbOutboundStore,
-  createDbProviderMessagePersistence
-} from './src/server/crm-orchestrator';
-import { EventBus } from './src/server/whatsapp/observability';
-import { WhatsAppProvider } from './src/server/whatsapp/whatsapp-provider';
-import { createWhatsAppApiRouter } from './src/server/whatsapp/api-adapter';
-import { aiService } from './src/server/ai-service';
-import {
-  requireAuth,
-  requirePermission,
-  rateLimit,
-  hashPassword,
-  verifyPassword,
-  generateAccessToken,
-  generateRefreshToken,
-  verifyToken
-} from './src/server/auth';
-import { AuthUser, LoginRequest, RegisterRequest, AuthResponse, UserRole } from './src/types';
-import { validatePublicHttpUrl } from './src/server/webhook-security';
+import 'dotenv/config';
+import http from 'node:http';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { createAppContext, type AppContext } from './src/server/app-context.ts';
+import type { LogLevel, UserDTO, UserRole } from './src/shared/contracts.ts';
 
-const app = express();
-const PORT = Number(process.env.PORT) || 3000;
-const isProduction = process.env.NODE_ENV === 'production';
-
-const eventBus = new EventBus();
-const whatsappProvider = new WhatsAppProvider({
-  outboundStore: createDbOutboundStore(),
-  providerMessageStore: createDbProviderMessagePersistence(),
-  connectionOptions: {
-    knownInstanceIdsProvider: () => db.getInstances().map((inst) => inst.id)
+declare global {
+  namespace Express {
+    interface Request {
+      authUser?: UserDTO;
+      authToken?: string;
+    }
   }
-});
-const crmOrchestrator = new CrmOrchestrator(whatsappProvider, eventBus);
-
-// ==========================================
-// SEGURANÇA: JWT_SECRET obrigatório em produção
-// ==========================================
-if (!process.env.JWT_SECRET && isProduction) {
-  console.error('[SEGURANÇA] JWT_SECRET não definido. Defina a variável de ambiente JWT_SECRET antes de iniciar em produção.');
-  process.exit(1);
 }
 
-// Valida força de senha mínima
-function validatePasswordStrength(password: string): { valid: boolean; message?: string } {
-  if (password.length < 8) {
-    return { valid: false, message: 'A senha deve ter pelo menos 8 caracteres.' };
-  }
-  if (!/[A-Z]/.test(password)) {
-    return { valid: false, message: 'A senha deve conter pelo menos uma letra maiúscula.' };
-  }
-  if (!/[a-z]/.test(password)) {
-    return { valid: false, message: 'A senha deve conter pelo menos uma letra minúscula.' };
-  }
-  if (!/[0-9]/.test(password)) {
-    return { valid: false, message: 'A senha deve conter pelo menos um número.' };
-  }
-  return { valid: true };
-}
+export function createExpressApp(ctx: AppContext) {
+  const app = express();
+  app.set('trust proxy', 1);
 
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
 
-// Request logging middleware (sem expor credenciais)
-app.use((req, res, next) => {
-  if (req.path.startsWith('/api') && !req.path.includes('/events') && !req.path.includes('/auth')) {
-    console.log(`[API] ${req.method} ${req.path}`);
-  }
-  next();
-});
+  app.use('/api/media/upload', express.raw({ type: '*/*', limit: '16mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
-// ==========================================
-// REAL-TIME SERVER-SENT EVENTS (SSE)
-// ==========================================
-app.get('/api/events', async (req, res) => {
-  // O EventSource nativo do navegador não suporta headers customizados.
-  // O token de autenticação é passado via query string (?token=xxx).
-  // Não logar o token para evitar vazamento em logs.
-  const token = typeof req.query.token === 'string' ? req.query.token : undefined;
-
-  if (!token) {
-    return res.status(401).json({ error: 'Não autenticado', code: 'UNAUTHORIZED' });
-  }
-
-  // Valida o token JWT usando verifyToken do auth.ts
-  const payload = verifyToken(token);
-  if (!payload) {
-    return res.status(401).json({ error: 'Token inválido ou expirado', code: 'UNAUTHORIZED' });
-  }
-
-  const user = db.getAuthUser(payload.sub);
-  if (!user || user.status !== 'active') {
-    return res.status(401).json({ error: 'Usuário inválido', code: 'UNAUTHORIZED' });
-  }
-
-  // Busca sessão ativa para o usuário
-  const sessions = db.getAuthSessionsByUserId(payload.sub);
-  const session = sessions.find(s => new Date(s.expiresAt) > new Date());
-  if (!session) {
-    return res.status(401).json({ error: 'Sessão expirada', code: 'UNAUTHORIZED' });
-  }
-
-  (req as any).auth = { user, session };
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  res.write(`data: ${JSON.stringify({ event: 'connected', timestamp: new Date().toISOString() })}\n\n`);
-
-  const listener = (payload: any) => {
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  const extractBearer = (req: Request): string => {
+    const authHeader = req.headers.authorization;
+    if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+      return authHeader.replace(/^Bearer\s+/i, '').trim();
+    }
+    return '';
   };
 
-  eventBus.on('event', listener);
-
-  const heartbeat = setInterval(() => {
-    res.write(': heartbeat\n\n');
-  }, 25000);
-
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    eventBus.off('event', listener);
-  });
-});
-
-// ==========================================
-// AUTH STATUS (público - sem autenticação)
-// ==========================================
-// Usado pelo frontend para decidir entre tela de login e setup inicial.
-app.get('/api/auth/status', (req, res) => {
-  try {
-    const needsSetup = !db.hasAnyAuthUser();
-    res.json({ needsSetup });
-  } catch (err: any) {
-    console.error('[Auth] Status error:', err.message);
-    // Em caso de erro, não interpretar como ausência de usuários.
-    // Retornar needsSetup=false para não exibir setup incorretamente.
-    res.status(500).json({ error: 'Erro interno do servidor', code: 'INTERNAL_ERROR' });
-  }
-});
-
-// ==========================================
-// AUTHENTICATION ENDPOINTS (públicos)
-// ==========================================
-
-// Setup do primeiro administrador (exigido quando não existe nenhum usuário auth)
-app.post('/api/auth/setup-first-admin', rateLimit(5, 300000), async (req, res) => {
-  try {
-    if (db.hasAnyAuthUser()) {
-      return res.status(403).json({ error: 'Administrador já configurado. Use /api/auth/login.' });
-    }
-
-    const { name, email, password } = req.body as { name?: string; email?: string; password?: string };
-    if (!name || !email || !password) {
-      return res.status(400).json({ error: 'Nome, email e senha são obrigatórios.' });
-    }
-
-    const strength = validatePasswordStrength(password);
-    if (!strength.valid) {
-      return res.status(400).json({ error: strength.message });
-    }
-
-    const existing = db.getAuthUserByEmail(email);
-    if (existing) {
-      return res.status(409).json({ error: 'Email já cadastrado.' });
-    }
-
-    const user = db.createAuthUser({ name, email, password, role: 'super_admin', mustChangePassword: false });
-    db.addLog('info', 'auth', `Primeiro administrador configurado: ${user.email}`);
-
-    const { passwordHash, ...userWithoutPassword } = user;
-    res.status(201).json({
-      message: 'Primeiro administrador configurado com sucesso.',
-      user: userWithoutPassword
-    });
-  } catch (err: any) {
-    console.error('[Auth] Setup first admin error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// Login
-app.post('/api/auth/login', rateLimit(10, 60000), async (req, res) => {
-  try {
-    const { email, password } = req.body as LoginRequest;
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email e senha são obrigatórios' });
-    }
-
-    const user = db.verifyPassword(email, password);
+  const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearer(req);
+    const user = ctx.identity.authenticateToken(token);
     if (!user) {
-      db.addLog('warn', 'auth', `Tentativa de login falhou para ${email}`);
-      return res.status(401).json({ error: 'Credenciais inválidas' });
+      res.status(401).json({ error: 'Não autenticado.' });
+      return;
     }
-
-    const session = db.createAuthSession(user.id, req.ip, req.get('user-agent'));
-    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role, sid: session.id });
-    const refreshToken = session.refreshToken;
-
-    db.updateAuthUserLastLogin(user.id);
-    db.addLog('info', 'auth', `Login bem-sucedido: ${user.email} (${user.role})`);
-
-    const { passwordHash, ...userWithoutPassword } = user;
-    const response: AuthResponse = {
-      user: userWithoutPassword as any,
-      accessToken,
-      refreshToken,
-      expiresIn: 15 * 60
-    };
-
-    res.json(response);
-  } catch (err: any) {
-    console.error('[Auth] Login error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// Register (super_admin only)
-app.post('/api/auth/register', requireAuth(['super_admin']), async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body as RegisterRequest;
-    if (!name || !email || !password) {
-      return res.status(400).json({ error: 'Nome, email e senha são obrigatórios' });
-    }
-
-    const strength = validatePasswordStrength(password);
-    if (!strength.valid) {
-      return res.status(400).json({ error: strength.message });
-    }
-
-    const existing = db.getAuthUserByEmail(email);
-    if (existing) {
-      return res.status(409).json({ error: 'Email já cadastrado' });
-    }
-
-    const validRoles: UserRole[] = ['super_admin', 'admin', 'supervisor', 'agent'];
-    const userRole = role && validRoles.includes(role) ? role : 'agent';
-
-    const user = db.createAuthUser({ name, email, password, role: userRole });
-    db.addLog('info', 'auth', `Usuário criado: ${user.email} (${user.role}) por ${(req as any).auth.user.email}`);
-
-    const { passwordHash, ...userWithoutPassword } = user;
-    res.status(201).json(userWithoutPassword);
-  } catch (err: any) {
-    console.error('[Auth] Register error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// Refresh token
-app.post('/api/auth/refresh', async (req, res) => {
-  try {
-    const { refreshToken } = req.body;
-    if (!refreshToken) {
-      return res.status(400).json({ error: 'Refresh token é obrigatório' });
-    }
-
-    const session = db.getAuthSessionByRefreshToken(refreshToken);
-    if (!session) {
-      return res.status(401).json({ error: 'Refresh token inválido ou expirado' });
-    }
-
-    const user = db.getAuthUser(session.userId);
-    if (!user || user.status !== 'active') {
-      return res.status(401).json({ error: 'Usuário inválido' });
-    }
-
-    db.deleteAuthSession(session.token);
-    const newSession = db.createAuthSession(user.id, req.ip, req.get('user-agent'));
-    const accessToken = generateAccessToken({ sub: user.id, email: user.email, role: user.role, sid: newSession.id });
-
-    const { passwordHash, ...userWithoutPassword } = user;
-    res.json({
-      user: userWithoutPassword,
-      accessToken,
-      refreshToken: newSession.refreshToken,
-      expiresIn: 15 * 60
-    });
-  } catch (err: any) {
-    console.error('[Auth] Refresh error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// Logout
-app.post('/api/auth/logout', requireAuth(), async (req, res) => {
-  try {
-    const auth = (req as any).auth;
-    db.deleteAuthSession(auth.session.token);
-    db.addLog('info', 'auth', `Logout: ${auth.user.email}`);
-    res.json({ message: 'Logout realizado com sucesso' });
-  } catch (err: any) {
-    console.error('[Auth] Logout error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// Get current user
-app.get('/api/auth/me', requireAuth(), async (req, res) => {
-  try {
-    const auth = (req as any).auth;
-    const { passwordHash, ...userWithoutPassword } = auth.user;
-    res.json({ user: userWithoutPassword, session: { expiresAt: auth.session.expiresAt } });
-  } catch (err: any) {
-    console.error('[Auth] Me error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// Change password
-app.post('/api/auth/change-password', requireAuth(), async (req, res) => {
-  try {
-    const auth = (req as any).auth;
-    const { currentPassword, newPassword } = req.body;
-    if (!currentPassword || !newPassword) {
-      return res.status(400).json({ error: 'Senha atual e nova senha são obrigatórias' });
-    }
-
-    const strength = validatePasswordStrength(newPassword);
-    if (!strength.valid) {
-      return res.status(400).json({ error: strength.message });
-    }
-
-    const valid = verifyPassword(currentPassword, auth.user.passwordHash);
-    if (!valid) {
-      return res.status(401).json({ error: 'Senha atual incorreta' });
-    }
-
-    const newHash = hashPassword(newPassword);
-    db.updateAuthUser(auth.user.id, { passwordHash: newHash, mustChangePassword: false });
-    db.addLog('info', 'auth', `Senha alterada: ${auth.user.email}`);
-    res.json({ message: 'Senha alterada com sucesso' });
-  } catch (err: any) {
-    console.error('[Auth] Change password error:', err.message);
-    res.status(500).json({ error: 'Erro interno do servidor' });
-  }
-});
-
-// List users (admin+)
-app.get('/api/auth/users', requireAuth(['super_admin', 'admin']), (req, res) => {
-  const users = db.getAuthUsers().map(u => {
-    const { passwordHash, ...userWithoutPassword } = u;
-    return userWithoutPassword;
-  });
-  res.json(users);
-});
-
-// Update user (super_admin only)
-app.put('/api/auth/users/:id', requireAuth(['super_admin']), (req, res) => {
-  const { name, email, role, status, avatar } = req.body;
-  const updated = db.updateAuthUser(req.params.id, { name, email, role, status, avatar });
-  if (!updated) return res.status(404).json({ error: 'Usuário não encontrado' });
-  const { passwordHash, ...userWithoutPassword } = updated;
-  db.addLog('info', 'auth', `Usuário atualizado: ${updated.email} por ${(req as any).auth.user.email}`);
-  res.json(userWithoutPassword);
-});
-
-// Delete user (super_admin only)
-app.delete('/api/auth/users/:id', requireAuth(['super_admin']), (req, res) => {
-  if (req.params.id === (req as any).auth.user.id) {
-    return res.status(400).json({ error: 'Não pode excluir a si mesmo' });
-  }
-  const success = db.deleteAuthUser(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Usuário não encontrado' });
-  db.addLog('info', 'auth', `Usuário excluído: ${req.params.id} por ${(req as any).auth.user.email}`);
-  res.json({ message: 'Usuário excluído com sucesso' });
-});
-
-// Clean expired sessions
-app.post('/api/auth/clean-sessions', requireAuth(['super_admin', 'admin']), (req, res) => {
-  const count = db.deleteExpiredAuthSessions();
-  res.json({ cleaned: count });
-});
-
-// ==========================================
-// PROTECTED API MIDDLEWARE (apenas rotas autenticadas)
-// Todas as rotas /api abaixo exigem autenticação.
-// ==========================================
-app.use('/api', requireAuth(), (req, res, next) => {
-  // Se não autenticado, 401
-  if (!(req as any).auth) {
-    return res.status(401).json({ error: 'Não autenticado', code: 'UNAUTHORIZED' });
-  }
-  next();
-});
-
-// ==========================================
-// REST API ENDPOINTS (protegidos)
-// ==========================================
-
-// --- WhatsApp Instances & Messaging (Baileys clean-room adapter) ---
-app.use('/api', createWhatsAppApiRouter({
-  provider: whatsappProvider,
-  db,
-  orchestrator: crmOrchestrator
-}));
-
-// --- Product Catalog ---
-app.get('/api/catalog', (req, res) => {
-  res.json(db.getProducts());
-});
-
-app.post('/api/catalog', requirePermission('catalog', 'write'), (req, res) => {
-  const { title, price, description, imageUrl, sku, inStock, category } = req.body;
-  if (!title || price === undefined) {
-    return res.status(400).json({ error: 'Título e preço são obrigatórios' });
-  }
-  const prod = db.createProduct({
-    title,
-    price: Number(price),
-    currency: 'BRL',
-    description: description || '',
-    imageUrl: imageUrl || 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=600&auto=format&fit=crop&q=80',
-    sku: sku || `SKU-${Date.now().toString(36).toUpperCase()}`,
-    inStock: inStock !== undefined ? inStock : true,
-    category: category || 'Geral',
-    retailerId: `ret_${Date.now().toString(36)}`
-  });
-  eventBus.broadcast('catalog.updated', prod);
-  res.status(201).json(prod);
-});
-
-app.put('/api/catalog/:id', requirePermission('catalog', 'write'), (req, res) => {
-  const updated = db.updateProduct(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: 'Produto não encontrado' });
-  eventBus.broadcast('catalog.updated', updated);
-  res.json(updated);
-});
-
-app.delete('/api/catalog/:id', requirePermission('catalog', 'write'), (req, res) => {
-  const success = db.deleteProduct(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Produto não encontrado' });
-  res.json({ message: 'Produto excluído do catálogo' });
-});
-
-// --- Campaigns (Baileys) ---
-app.get('/api/campaigns', (req, res) => {
-  res.json(db.getCampaigns());
-});
-
-app.post('/api/campaigns', requirePermission('campaigns', 'write'), (req, res) => {
-  const { name, message, instanceId, targetTags } = req.body;
-  if (!name || !message || !instanceId) {
-    return res.status(400).json({ error: 'Nome, mensagem e instanceId são obrigatórios' });
-  }
-  const inst = db.getInstance(instanceId);
-  if (!inst) return res.status(404).json({ error: 'Instância não encontrada' });
-
-  const tags = Array.isArray(targetTags) ? targetTags : [];
-  const contacts = db.getContacts().filter(c =>
-    c.optInStatus === 'OPT_IN' && (tags.length === 0 || tags.some((tag: string) => c.tags.includes(tag)))
-  );
-
-  const camp = db.createCampaign({
-    name,
-    message,
-    instanceId,
-    status: 'scheduled',
-    audienceCount: contacts.length,
-    targetTags: tags
-  });
-  res.status(201).json(camp);
-});
-
-app.post('/api/campaigns/:id/start', requirePermission('campaigns', 'write'), async (req, res) => {
-  const camp = db.getCampaigns().find(c => c.id === req.params.id);
-  if (!camp) return res.status(404).json({ error: 'Campanha não encontrada' });
-  if (camp.status === 'running' || camp.status === 'completed') {
-    return res.status(409).json({ error: 'Esta campanha já foi iniciada ou concluída' });
-  }
-  if (!whatsappProvider.isConnected(camp.instanceId)) {
-    return res.status(409).json({ error: 'A instância WhatsApp da campanha não está conectada' });
-  }
-
-  db.updateCampaign(camp.id, { status: 'running' });
-  eventBus.broadcast('campaign.updated', { id: camp.id, status: 'running' });
-
-  const tags: string[] = camp.targetTags || [];
-  const contacts = db.getContacts().filter(c =>
-    c.optInStatus === 'OPT_IN' && (tags.length === 0 || tags.some(tag => c.tags.includes(tag)))
-  );
-  let sent = 0;
-  let failed = 0;
-
-  for (const contact of contacts) {
-    try {
-      await whatsappProvider.sendMessage({
-        instanceId: camp.instanceId,
-        to: contact.whatsappJid || contact.phone,
-        text: camp.message,
-        type: 'text',
-        campaignId: camp.id
-      });
-      sent++;
-    } catch (err) {
-      failed++;
-      db.addLog('error', 'campaign', `Falha no envio da campanha "${camp.name}" para o contato ${contact.id}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  db.recalculateCampaignStats(camp.id);
-  const updated = db.updateCampaign(camp.id, {
-    status: 'completed',
-    sentCount: sent,
-    failedCount: failed,
-    audienceCount: contacts.length
-  });
-  eventBus.broadcast('campaign.updated', updated);
-  db.addLog('info', 'campaign', `Campanha "${camp.name}" concluída: ${sent} aceitas pelo socket, ${failed} falhas.`);
-
-  res.json({ message: 'Disparo de campanha concluído', campaign: updated });
-});
-
-// --- Conversations ---
-app.get('/api/conversations', (req, res) => {
-  res.json(db.getConversations());
-});
-
-app.get('/api/conversations/:id', (req, res) => {
-  const conv = db.getConversation(req.params.id);
-  if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
-  res.json(conv);
-});
-
-app.post('/api/conversations/:id/assign', requirePermission('contacts', 'write'), (req, res) => {
-  const { agentId, agentName } = req.body;
-  const updated = db.updateConversation(req.params.id, {
-    assignedAgentId: agentId,
-    assignedAgentName: agentName
-  });
-  if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
-  eventBus.broadcast('conversation.updated', updated);
-  res.json(updated);
-});
-
-app.post('/api/conversations/:id/status', requirePermission('contacts', 'write'), (req, res) => {
-  const { status } = req.body;
-  const updated = db.updateConversation(req.params.id, { status });
-  if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
-  eventBus.broadcast('conversation.updated', updated);
-  res.json(updated);
-});
-
-app.post('/api/conversations/:id/read', requirePermission('contacts', 'write'), (req, res) => {
-  const updated = db.updateConversation(req.params.id, { unreadCount: 0 });
-  if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
-  eventBus.broadcast('conversation.updated', updated);
-  res.json(updated);
-});
-
-app.post('/api/conversations/:id/favorite', requirePermission('contacts', 'write'), (req, res) => {
-  const conv = db.getConversation(req.params.id);
-  if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
-  const updated = db.updateConversation(req.params.id, { isFavorite: !conv.isFavorite });
-  eventBus.broadcast('conversation.updated', updated);
-  res.json(updated);
-});
-
-app.post('/api/conversations/:id/archive', requirePermission('contacts', 'write'), (req, res) => {
-  const conv = db.getConversation(req.params.id);
-  if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
-  const updated = db.updateConversation(req.params.id, { isArchived: !conv.isArchived });
-  eventBus.broadcast('conversation.updated', updated);
-  res.json(updated);
-});
-
-// --- Contacts ---
-app.get('/api/contacts', (req, res) => {
-  res.json(db.getContacts());
-});
-
-app.post('/api/contacts', requirePermission('contacts', 'write'), (req, res) => {
-  const { name, phone, email, company, tags, notes, source, optInStatus } = req.body;
-  if (!name || !phone) {
-    return res.status(400).json({ error: 'Nome e telefone são obrigatórios' });
-  }
-  const contact = db.createContact({ name, phone, email, company, tags, notes, source, optInStatus });
-  eventBus.broadcast('contact.created', contact);
-  res.status(201).json(contact);
-});
-
-app.put('/api/contacts/:id', requirePermission('contacts', 'write'), (req, res) => {
-  const updated = db.updateContact(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: 'Contato não encontrado' });
-  eventBus.broadcast('contact.updated', updated);
-  res.json(updated);
-});
-
-app.delete('/api/contacts/:id', requirePermission('contacts', 'write'), (req, res) => {
-  const success = db.deleteContact(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Contato não encontrado' });
-  res.json({ message: 'Contato excluído com sucesso' });
-});
-
-app.post('/api/contacts/import', requirePermission('contacts', 'write'), (req, res) => {
-  const { contacts } = req.body;
-  if (!Array.isArray(contacts)) {
-    return res.status(400).json({ error: 'Lista de contatos inválida' });
-  }
-  const created: any[] = [];
-  contacts.forEach((item: any) => {
-    if (item.name && item.phone) {
-      created.push(db.createContact(item));
-    }
-  });
-  db.addLog('info', 'crm', `${created.length} contatos importados via CSV.`);
-  res.json({ importedCount: created.length, contacts: created });
-});
-
-// --- CRM Leads ---
-app.get('/api/leads', (req, res) => {
-  res.json(db.getLeads());
-});
-
-app.post('/api/leads', requirePermission('leads', 'write'), (req, res) => {
-  const { title, stageId, value, contactName, contactPhone, company, priority, notes, tags, productId, productName } = req.body;
-  if (!title || !stageId) {
-    return res.status(400).json({ error: 'Título e etapa do funil são obrigatórios' });
-  }
-  const lead = db.createLead({
-    title,
-    stageId,
-    value,
-    contactName,
-    contactPhone,
-    company,
-    priority,
-    notes,
-    tags,
-    productId,
-    productName
-  });
-  eventBus.broadcast('lead.created', lead);
-  crmOrchestrator.dispatchWebhooks('lead.created', lead);
-  res.status(201).json(lead);
-});
-
-app.put('/api/leads/:id', requirePermission('leads', 'write'), (req, res) => {
-  const updated = db.updateLead(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: 'Lead não encontrado' });
-  eventBus.broadcast('lead.updated', updated);
-  res.json(updated);
-});
-
-app.post('/api/leads/:id/move', requirePermission('leads', 'write'), (req, res) => {
-  const { stageId } = req.body;
-  if (!stageId) return res.status(400).json({ error: 'stageId é obrigatório' });
-  const lead = db.moveLeadStage(req.params.id, stageId);
-  if (!lead) return res.status(404).json({ error: 'Lead não encontrado' });
-  eventBus.broadcast('lead.moved', lead);
-  crmOrchestrator.dispatchWebhooks('lead.moved', lead);
-  res.json(lead);
-});
-
-app.delete('/api/leads/:id', requirePermission('leads', 'write'), (req, res) => {
-  const success = db.deleteLead(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Lead não encontrado' });
-  res.json({ message: 'Lead excluído com sucesso' });
-});
-
-// --- Pipelines ---
-app.get('/api/pipelines', (req, res) => {
-  res.json(db.getPipelines());
-});
-
-// --- Automations ---
-app.get('/api/automations', (req, res) => {
-  res.json(db.getAutomations());
-});
-
-app.post('/api/automations', requirePermission('automations', 'write'), (req, res) => {
-  const { title, description, trigger, triggerConfig, actions, isActive } = req.body;
-  if (!title || !trigger) return res.status(400).json({ error: 'Título e gatilho são obrigatórios' });
-  const rule = db.createAutomation({
-    title,
-    description: description || '',
-    trigger,
-    triggerConfig: triggerConfig || {},
-    actions: actions || [],
-    isActive: isActive !== undefined ? isActive : true
-  });
-  res.status(201).json(rule);
-});
-
-app.put('/api/automations/:id', requirePermission('automations', 'write'), (req, res) => {
-  const updated = db.updateAutomation(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: 'Regra de automação não encontrada' });
-  res.json(updated);
-});
-
-app.delete('/api/automations/:id', requirePermission('automations', 'write'), (req, res) => {
-  const success = db.deleteAutomation(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Regra de automação não encontrada' });
-  res.json({ message: 'Automação excluída com sucesso' });
-});
-
-// --- Chatbot ---
-app.get('/api/chatbot', (req, res) => {
-  res.json(db.getChatbotConfig());
-});
-
-app.put('/api/chatbot', requirePermission('chatbot', 'write'), (req, res) => {
-  const updated = db.updateChatbotConfig(req.body);
-  res.json(updated);
-});
-
-// --- AI Copilot Suggestion ---
-app.post('/api/ai/suggest', async (req, res) => {
-  try {
-    const { message, context, prompt } = req.body;
-    const reply = await aiService.generateChatbotReply(message || '', context || [], prompt);
-    res.json({ suggestion: reply });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// --- Webhooks ---
-app.get('/api/webhooks', (req, res) => {
-  res.json(db.getWebhooks());
-});
-
-app.post('/api/webhooks', requirePermission('webhooks', 'write'), async (req, res) => {
-  const { url, description, events, secret } = req.body;
-  if (!url) return res.status(400).json({ error: 'URL é obrigatória' });
-  try {
-    await validatePublicHttpUrl(url);
-  } catch (err: any) {
-    return res.status(400).json({ error: err.message || 'URL de webhook inválida' });
-  }
-  const wh = db.createWebhook({
-    url,
-    description: description || '',
-    events: events || ['*'],
-    secret: secret || `whsec_${crypto.randomBytes(32).toString('hex')}`,
-    isActive: true
-  });
-  res.status(201).json(wh);
-});
-
-app.delete('/api/webhooks/:id', requirePermission('webhooks', 'write'), (req, res) => {
-  const success = db.deleteWebhook(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Webhook não encontrado' });
-  res.json({ message: 'Webhook excluído com sucesso' });
-});
-
-app.post('/api/webhooks/:id/test', requirePermission('webhooks', 'write'), async (req, res) => {
-  const wh = db.getWebhooks().find(w => w.id === req.params.id);
-  if (!wh) return res.status(404).json({ error: 'Webhook não encontrado' });
-
-  if (!wh.isActive) return res.status(409).json({ error: 'Ative o webhook antes de testar' });
-
-  const results = await crmOrchestrator.dispatchWebhooks('ping.test', {
-    test: true,
-    webhookId: wh.id,
-    timestamp: new Date().toISOString(),
-    message: 'Disparo de teste da plataforma WhatsBot'
-  }, wh.id);
-  const delivery = results[0];
-
-  if (!delivery?.ok) {
-    return res.status(502).json({
-      error: 'O endpoint não confirmou o recebimento do teste',
-      delivery: delivery || null
-    });
-  }
-
-  res.json({ message: 'Webhook respondeu com sucesso', webhook: wh, delivery });
-});
-
-app.get('/api/webhooks/logs', (req, res) => {
-  res.json(db.getWebhookLogs());
-});
-
-// --- Analytics ---
-app.get('/api/analytics', (req, res) => {
-  res.json(db.getAnalyticsSummary());
-});
-
-// --- Users & Team ---
-app.get('/api/users', requirePermission('users', 'read'), (req, res) => {
-  res.json(db.getUsers());
-});
-
-// --- API Keys ---
-app.get('/api/apikeys', requirePermission('apikeys', 'read'), (req, res) => {
-  res.json(db.getApiKeys());
-});
-
-app.post('/api/apikeys', requirePermission('apikeys', 'write'), (_req, res) => {
-  res.status(501).json({
-    error: 'Autenticação por API key ainda não está implementada. Use um JWT de sessão obtido em /api/auth/login.'
-  });
-});
-
-app.delete('/api/apikeys/:id', requirePermission('apikeys', 'write'), (req, res) => {
-  const success = db.deleteApiKey(req.params.id);
-  if (!success) return res.status(404).json({ error: 'Chave não encontrada' });
-  res.json({ message: 'Chave removida com sucesso' });
-});
-
-// --- Logs & Health ---
-app.get('/api/logs', requireAuth(), (req, res) => {
-  res.json(db.getLogs());
-});
-
-app.get('/api/system/sqlite-status', requireAuth(), (req, res) => {
-  res.json(db.getSqliteDiagnostics());
-});
-
-app.post('/api/system/sqlite-reinstall', requireAuth(['super_admin']), (req, res) => {
-  res.json(db.reinitializeSqlite());
-});
-
-app.get('/api/health', (req, res) => {
-  const sqlite = db.getSqliteDiagnostics();
-  res.json({
-    status: 'healthy',
-    uptime: process.uptime(),
-    timestamp: new Date().toISOString(),
-    memory: process.memoryUsage(),
-    database: {
-      engine: sqlite.sqliteEngine,
-      version: sqlite.sqliteVersion,
-      osType: sqlite.osType,
-      osLabel: sqlite.osLabel,
-      journalMode: sqlite.journalMode,
-      dbPath: sqlite.dbPath
-    },
-    engine: whatsappProvider.getDiagnostics()
-  });
-});
-
-// ==========================================
-// VITE DEV SERVER OR STATIC ASSETS
-// ==========================================
-async function startServer() {
-  if (!isProduction) {
-    const { createServer } = await import('vite');
-    const vite = await createServer({
-      server: { middlewareMode: true },
-      appType: 'spa'
-    });
-
-    app.use(vite.middlewares);
-
-    app.use('*', async (req, res, next) => {
-      const url = req.originalUrl;
-      try {
-        let template = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
-        template = await vite.transformIndexHtml(url, template);
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
-      } catch (e: any) {
-        vite.ssrFixStacktrace(e);
-        next(e);
-      }
-    });
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
-  }
-
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[WA Connect] Server running on http://0.0.0.0:${PORT} in ${isProduction ? 'production' : 'development'} mode`);
-    void whatsappProvider.start().catch((err) => {
-      console.error('[WA Connect] Failed to recover persisted WhatsApp sessions:', err);
-    });
-  });
-
-  const handleShutdown = async (signal: string) => {
-    console.log(`[WA Connect] Received ${signal}; closing sockets and SQLite auth stores without logging out...`);
-    await whatsappProvider.stop().catch(() => undefined);
-    server.close(() => process.exit(0));
+    req.authUser = user;
+    req.authToken = token;
+    next();
   };
 
-  process.once('SIGTERM', () => {
-    void handleShutdown('SIGTERM');
+  const requireRole = (...roles: UserRole[]) => {
+    return (req: Request, res: Response, next: NextFunction) => {
+      if (!req.authUser || !roles.includes(req.authUser.role)) {
+        res.status(403).json({ error: 'Permissão insuficiente.' });
+        return;
+      }
+      next();
+    };
+  };
+
+  // --- Health & Public Auth Bootstrap ---
+  app.get('/api/health', (req, res) => {
+    const token = extractBearer(req);
+    const user = token ? ctx.identity.authenticateToken(token) : null;
+    const report = ctx.operations.getHealthReport({
+      activeWsClients: ctx.wsHub.getActiveClientCount(),
+      activeSockets: ctx.motor.getActiveSocketCount(),
+    });
+
+    if (!user) {
+      res.status(report.status === 'healthy' ? 200 : 503).json({
+        status: report.status,
+        timestamp: report.timestamp,
+        uptimeSeconds: report.uptimeSeconds,
+        databaseOk: report.database.ok,
+      });
+      return;
+    }
+
+    res.status(report.status === 'healthy' ? 200 : 503).json(report);
   });
-  process.once('SIGINT', () => {
-    void handleShutdown('SIGINT');
+
+  app.get('/api/auth/setup-status', (_req, res) => {
+    res.json(ctx.identity.getSetupStatus());
   });
+
+  app.post('/api/auth/setup-admin', async (req, res) => {
+    try {
+      const { name, email, password } = req.body ?? {};
+      const session = await ctx.identity.bootstrapInitialAdmin({
+        name: String(name ?? ''),
+        email: String(email ?? ''),
+        password: String(password ?? ''),
+        userAgent: req.headers['user-agent'],
+      });
+      res.status(201).json(session);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao configurar admin.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { email, password } = req.body ?? {};
+      const session = await ctx.identity.login({
+        email: String(email ?? ''),
+        password: String(password ?? ''),
+        userAgent: req.headers['user-agent'],
+      });
+      res.json(session);
+    } catch (err) {
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Falha de autenticação.' });
+    }
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    if (req.authToken) {
+      ctx.identity.logout(req.authToken);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  // --- Users & RBAC ---
+  app.get('/api/users', requireAuth, requireRole('admin'), (_req, res) => {
+    res.json({ users: ctx.identity.listUsers() });
+  });
+
+  app.post('/api/users', requireAuth, requireRole('admin'), async (req, res) => {
+    try {
+      const { name, email, password, role } = req.body ?? {};
+      const user = await ctx.identity.createUser(req.authUser!, {
+        name: String(name ?? ''),
+        email: String(email ?? ''),
+        password: String(password ?? ''),
+        role: role as UserRole,
+      });
+      res.status(201).json({ user });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao criar usuário.' });
+    }
+  });
+
+  app.patch('/api/users/:id', requireAuth, requireRole('admin'), async (req, res) => {
+    try {
+      const { name, role, isActive, password } = req.body ?? {};
+      const user = await ctx.identity.updateUser(req.authUser!, String(req.params.id), {
+        name: typeof name === 'string' ? name : undefined,
+        role: role as UserRole | undefined,
+        isActive: typeof isActive === 'boolean' ? isActive : undefined,
+        password: typeof password === 'string' && password.length > 0 ? password : undefined,
+      });
+      res.json({ user });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao atualizar usuário.' });
+    }
+  });
+
+  // --- Instances ---
+  app.get('/api/instances', requireAuth, (req, res) => {
+    res.json({ instances: ctx.instances.listInstancesForUser(req.authUser!) });
+  });
+
+  app.post('/api/instances', requireAuth, requireRole('admin', 'operator'), (req, res) => {
+    try {
+      const instance = ctx.instances.createInstance(req.authUser!, {
+        name: String(req.body?.name ?? ''),
+      });
+      ctx.wsHub.broadcastForInstance(instance.id, { type: 'instance.updated', instance });
+      res.status(201).json({ instance });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao criar instância.' });
+    }
+  });
+
+  app.get('/api/instances/:id', requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    if (!ctx.identity.canAccessInstance(req.authUser!, id, 'read')) {
+      res.status(403).json({ error: 'Acesso negado à instância.' });
+      return;
+    }
+    const instance = ctx.instances.getInstanceById(id);
+    if (!instance) {
+      res.status(404).json({ error: 'Instância não encontrada.' });
+      return;
+    }
+    res.json({ instance });
+  });
+
+  app.post('/api/instances/:id/connect', requireAuth, async (req, res) => {
+    try {
+      const instance = await ctx.instances.connect(req.authUser!, String(req.params.id));
+      res.json({ instance });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao conectar instância.';
+      res.status(msg.includes('permissão') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/instances/:id/disconnect', requireAuth, async (req, res) => {
+    try {
+      const logout = Boolean(req.body?.logout);
+      const instance = await ctx.instances.disconnect(req.authUser!, String(req.params.id), logout);
+      res.json({ instance });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao desconectar instância.';
+      res.status(msg.includes('permissão') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/instances/:id', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    try {
+      if (!ctx.identity.canAccessInstance(req.authUser!, id, 'manage')) {
+        res.status(403).json({ error: 'Sem permissão para excluir instância.' });
+        return;
+      }
+      await ctx.instances.deleteInstance(req.authUser!, id);
+      ctx.wsHub.broadcastForInstance(id, { type: 'instance.deleted', instanceId: id });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao excluir instância.' });
+    }
+  });
+
+  app.get('/api/instances/:id/access', requireAuth, requireRole('admin'), (req, res) => {
+    res.json({ access: ctx.instances.listInstanceAccess(String(req.params.id)) });
+  });
+
+  app.post('/api/instances/:id/access', requireAuth, requireRole('admin'), (req, res) => {
+    try {
+      const access = ctx.instances.grantInstanceAccess(
+        req.authUser!,
+        String(req.params.id),
+        String(req.body?.userId ?? ''),
+        req.body?.permission ?? 'send'
+      );
+      res.json({ access });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao conceder acesso.' });
+    }
+  });
+
+  app.delete('/api/instances/:id/access/:userId', requireAuth, requireRole('admin'), (req, res) => {
+    const access = ctx.instances.revokeInstanceAccess(
+      req.authUser!,
+      String(req.params.id),
+      String(req.params.userId)
+    );
+    res.json({ access });
+  });
+
+  // --- Conversations & Messages ---
+  app.get('/api/conversations', requireAuth, (req, res) => {
+    const accessible = ctx.identity.listAccessibleInstanceIds(req.authUser!);
+    const filterInstanceId = typeof req.query.instanceId === 'string' ? req.query.instanceId : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const targetIds = filterInstanceId
+      ? accessible.filter((id) => id === filterInstanceId)
+      : accessible;
+    res.json({ conversations: ctx.messages.listConversations(targetIds, search) });
+  });
+
+  app.post('/api/conversations', requireAuth, (req, res) => {
+    const instanceId = String(req.body?.instanceId ?? '');
+    if (!ctx.identity.canAccessInstance(req.authUser!, instanceId, 'send')) {
+      res.status(403).json({ error: 'Sem permissão para iniciar conversa nesta instância.' });
+      return;
+    }
+    try {
+      const conversation = ctx.messages.ensureConversation({
+        instanceId,
+        target: String(req.body?.target ?? ''),
+        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+      });
+      res.status(201).json({ conversation });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao abrir conversa.' });
+    }
+  });
+
+  app.post('/api/conversations/:id/read', requireAuth, (req, res) => {
+    const conv = ctx.messages.getConversationById(String(req.params.id));
+    if (!conv || !ctx.identity.canAccessInstance(req.authUser!, conv.instanceId, 'read')) {
+      res.status(404).json({ error: 'Conversa não encontrada.' });
+      return;
+    }
+    const updated = ctx.messages.markConversationRead(conv.id);
+    res.json({ conversation: updated });
+  });
+
+  app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
+    const conv = ctx.messages.getConversationById(String(req.params.id));
+    if (!conv || !ctx.identity.canAccessInstance(req.authUser!, conv.instanceId, 'read')) {
+      res.status(404).json({ error: 'Conversa não encontrada.' });
+      return;
+    }
+    const limit = req.query.limit ? Number(req.query.limit) : 200;
+    res.json({ messages: ctx.messages.listMessages(conv.id, limit) });
+  });
+
+  app.post('/api/messages/send', requireAuth, async (req, res) => {
+    const instanceId = String(req.body?.instanceId ?? '');
+    if (!ctx.identity.canAccessInstance(req.authUser!, instanceId, 'send')) {
+      res.status(403).json({ error: 'Sem permissão para enviar nesta instância.' });
+      return;
+    }
+    try {
+      const message = await ctx.messages.sendOutbound(
+        {
+          instanceId,
+          target: String(req.body?.target ?? ''),
+          body: String(req.body?.body ?? ''),
+          mediaId: typeof req.body?.mediaId === 'string' ? req.body.mediaId : null,
+          conversationId:
+            typeof req.body?.conversationId === 'string' ? req.body.conversationId : undefined,
+        },
+        (payload) => ctx.motor.sendViaInstance(payload)
+      );
+      res.status(message.state === 'failed' ? 502 : 201).json({ message });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao enviar mensagem.' });
+    }
+  });
+
+  app.get('/api/messages/:id/transitions', requireAuth, (req, res) => {
+    const msg = ctx.messages.getMessageById(String(req.params.id));
+    if (!msg || !ctx.identity.canAccessInstance(req.authUser!, msg.instanceId, 'read')) {
+      res.status(404).json({ error: 'Mensagem não encontrada.' });
+      return;
+    }
+    res.json({ transitions: ctx.messages.getMessageTransitions(msg.id) });
+  });
+
+  // --- Media Upload & Download ---
+  app.post('/api/media/upload', requireAuth, (req, res) => {
+    const instanceId = String(req.headers['x-instance-id'] ?? '');
+    if (!ctx.identity.canAccessInstance(req.authUser!, instanceId, 'send')) {
+      res.status(403).json({ error: 'Sem permissão para enviar mídia nesta instância.' });
+      return;
+    }
+    try {
+      const rawBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const originalName = decodeURIComponent(String(req.headers['x-file-name'] ?? 'arquivo'));
+      const mimeType = String(req.headers['content-type'] ?? 'application/octet-stream');
+      const media = ctx.mediaStorage.saveBuffer({
+        instanceId,
+        buffer: rawBuffer,
+        originalName,
+        mimeType,
+      });
+      res.status(201).json({ media });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Falha no upload de mídia.' });
+    }
+  });
+
+  app.get('/api/media/:id', requireAuth, (req, res) => {
+    const loaded = ctx.mediaStorage.readMediaBytes(String(req.params.id));
+    if (!loaded) {
+      res.status(404).json({ error: 'Mídia não encontrada.' });
+      return;
+    }
+    if (!ctx.identity.canAccessInstance(req.authUser!, loaded.meta.instanceId, 'read')) {
+      res.status(403).json({ error: 'Acesso negado à mídia.' });
+      return;
+    }
+    res.setHeader('Content-Type', loaded.meta.mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${loaded.meta.originalName.replace(/"/g, '')}"`
+    );
+    res.send(loaded.buffer);
+  });
+
+  // --- Contacts ---
+  app.get('/api/contacts', requireAuth, (req, res) => {
+    const accessible = ctx.identity.listAccessibleInstanceIds(req.authUser!);
+    const filterInstanceId = typeof req.query.instanceId === 'string' ? req.query.instanceId : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const targetIds = filterInstanceId
+      ? accessible.filter((id) => id === filterInstanceId)
+      : accessible;
+    res.json({ contacts: ctx.contacts.listContacts(targetIds, search) });
+  });
+
+  app.post('/api/contacts', requireAuth, (req, res) => {
+    const instanceId = String(req.body?.instanceId ?? '');
+    if (!ctx.identity.canAccessInstance(req.authUser!, instanceId, 'send')) {
+      res.status(403).json({ error: 'Sem permissão para criar contato nesta instância.' });
+      return;
+    }
+    try {
+      const contact = ctx.contacts.createOrUpdateManual({
+        instanceId,
+        target: String(req.body?.target ?? ''),
+        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      ctx.wsHub.broadcastForInstance(instanceId, { type: 'contact.updated', contact });
+      res.status(201).json({ contact });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar contato.' });
+    }
+  });
+
+  app.patch('/api/contacts/:id', requireAuth, (req, res) => {
+    const existing = ctx.contacts.getContactById(String(req.params.id));
+    if (!existing || !ctx.identity.canAccessInstance(req.authUser!, existing.instanceId, 'send')) {
+      res.status(404).json({ error: 'Contato não encontrado.' });
+      return;
+    }
+    try {
+      const contact = ctx.contacts.updateContact(existing.id, {
+        displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
+        notes: req.body?.notes !== undefined ? (req.body.notes ? String(req.body.notes) : null) : undefined,
+      });
+      ctx.wsHub.broadcastForInstance(contact.instanceId, { type: 'contact.updated', contact });
+      res.json({ contact });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao atualizar contato.' });
+    }
+  });
+
+  // --- Operations: Metrics, Logs, Audit, Reports, Backups ---
+  app.get('/api/operations/metrics', requireAuth, (req, res) => {
+    const ids = ctx.identity.listAccessibleInstanceIds(req.authUser!);
+    res.json({ metrics: ctx.operations.getMetrics(ids) });
+  });
+
+  app.get('/api/operations/logs', requireAuth, (req, res) => {
+    const ids = ctx.identity.listAccessibleInstanceIds(req.authUser!);
+    const instanceId = typeof req.query.instanceId === 'string' ? req.query.instanceId : undefined;
+    if (instanceId && !ctx.identity.canAccessInstance(req.authUser!, instanceId, 'read')) {
+      res.status(403).json({ error: 'Sem permissão para logs desta instância.' });
+      return;
+    }
+    const level = typeof req.query.level === 'string' ? (req.query.level as LogLevel) : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 150;
+
+    res.json({
+      logs: ctx.operations.listSystemLogs({
+        instanceIds: ids,
+        isAdmin: req.authUser!.role === 'admin',
+        instanceId,
+        level,
+        limit,
+      }),
+    });
+  });
+
+  app.get('/api/operations/audit', requireAuth, requireRole('admin'), (req, res) => {
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    res.json({ audit: ctx.operations.listAuditLogs(limit) });
+  });
+
+  app.get('/api/operations/reports/csv', requireAuth, (req, res) => {
+    const ids = ctx.identity.listAccessibleInstanceIds(req.authUser!);
+    const csv = ctx.operations.exportTransitionsCsv(ids);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="waconnect-transitions.csv"');
+    res.send(csv);
+  });
+
+  app.get('/api/operations/backups', requireAuth, requireRole('admin'), (_req, res) => {
+    res.json({ backups: ctx.operations.listBackups() });
+  });
+
+  app.post('/api/operations/backups', requireAuth, requireRole('admin'), async (req, res) => {
+    try {
+      const backup = await ctx.operations.createBackup(req.authUser!);
+      ctx.identity.writeAuditLog({
+        actorUserId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'backup.created',
+        targetType: 'backup',
+        targetId: backup.id,
+        details: { filename: backup.filename, sizeBytes: backup.sizeBytes },
+      });
+      res.status(201).json({ backup });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao criar backup.' });
+    }
+  });
+
+  app.post('/api/operations/backups/:id/verify', requireAuth, requireRole('admin'), (req, res) => {
+    const result = ctx.operations.verifyBackup(String(req.params.id));
+    res.status(result.valid ? 200 : 400).json(result);
+  });
+
+  app.get('/api/operations/backups/:id/download', requireAuth, requireRole('admin'), (req, res) => {
+    const found = ctx.operations.getBackupFilePath(String(req.params.id));
+    if (!found) {
+      res.status(404).json({ error: 'Backup não encontrado.' });
+      return;
+    }
+    res.download(found.absPath, found.meta.filename);
+  });
+
+  return app;
 }
 
-startServer().catch(err => {
-  console.error('[WA Connect] Startup failed:', err);
-});
+async function startServer() {
+  const ctx = createAppContext();
+  const app = createExpressApp(ctx);
+  const httpServer = http.createServer(app);
+  ctx.wsHub.attach(httpServer);
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  httpServer.listen(port, '0.0.0.0', () => {
+    ctx.logger.info('server', `WA Connect iniciado na porta ${port}`, {
+      context: { env: process.env.NODE_ENV ?? 'development' },
+    });
+    ctx.motor.recoverSessionsOnStartup().catch((err) => {
+      ctx.logger.error('server', 'Falha na recuperação inicial das instâncias', {
+        context: { error: err instanceof Error ? err.message : String(err) },
+      });
+    });
+  });
+
+  let shuttingDown = false;
+  const handleSignal = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    ctx.logger.info('server', `Sinal ${signal} recebido, encerrando graciosamente`);
+    await ctx.shutdown();
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGINT', () => void handleSignal('SIGINT'));
+  process.on('SIGTERM', () => void handleSignal('SIGTERM'));
+}
+
+const isEntrypoint = process.argv[1] && import.meta.url.endsWith(path.basename(process.argv[1]));
+if (isEntrypoint) {
+  startServer().catch((err) => {
+    console.error('Failed to start WA Connect server:', err);
+    process.exit(1);
+  });
+}

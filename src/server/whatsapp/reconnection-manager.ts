@@ -1,170 +1,188 @@
 import { DisconnectReason } from '@whiskeysockets/baileys';
 import type { InstanceStatus } from '../../types';
+import type { ReconnectionPolicyConfig } from './types';
 
 export type DisconnectAction =
-  | 'logged_out'
   | 'reconnect_immediate'
   | 'reconnect_backoff'
-  | 'qr_expired'
-  | 'stop'
-  | 'error';
+  | 'logged_out'
+  | 'stop_conflict'
+  | 'stop_forbidden'
+  | 'stop_multidevice_mismatch';
 
 export interface DisconnectClassification {
+  statusCode?: number;
   action: DisconnectAction;
-  nextStatus: InstanceStatus;
-  clearAuth: boolean;
+  clearCredentials: boolean;
+  shouldReconnect: boolean;
+  terminalStatus: InstanceStatus;
+  errorCode: string;
   reason: string;
-  errorCode?: string;
 }
-
-export interface ReconnectionPolicyConfig {
-  baseDelayMs: number;
-  maxDelayMs: number;
-  maxAttempts: number;
-  jitterRatio: number;
-}
-
-const DEFAULT_POLICY: ReconnectionPolicyConfig = {
-  baseDelayMs: 1500,
-  maxDelayMs: 60000,
-  maxAttempts: 12,
-  jitterRatio: 0.2
-};
 
 export function extractBoomStatusCode(error: unknown): number | undefined {
-  if (!error || typeof error !== 'object') return undefined;
+  if (!error || typeof error !== 'object') {
+    return undefined;
+  }
   const errObj = error as {
     output?: { statusCode?: unknown };
     statusCode?: unknown;
+    status?: unknown;
+    data?: { statusCode?: unknown };
   };
-  if (typeof errObj.output?.statusCode === 'number') {
-    return errObj.output.statusCode;
-  }
-  if (typeof errObj.statusCode === 'number') {
-    return errObj.statusCode;
-  }
-  return undefined;
+  const candidate =
+    errObj.output?.statusCode ?? errObj.statusCode ?? errObj.status ?? errObj.data?.statusCode;
+  return typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : undefined;
 }
 
-export function classifyDisconnectReason(params: {
-  statusCode?: number;
-  hasRegisteredCreds: boolean;
-  errorMessage?: string;
-}): DisconnectClassification {
-  const { statusCode, hasRegisteredCreds, errorMessage } = params;
+export function classifyDisconnectReason(error: unknown): DisconnectClassification {
+  const statusCode = extractBoomStatusCode(error);
+  const rawMessage = error instanceof Error ? error.message : '';
 
   if (statusCode === DisconnectReason.loggedOut || statusCode === 516) {
     return {
+      statusCode,
       action: 'logged_out',
-      nextStatus: 'logged_out',
-      clearAuth: true,
-      errorCode: `WA_${statusCode}`,
-      reason: 'Sessão encerrada pelo WhatsApp ou aparelho desconectado.'
+      clearCredentials: true,
+      shouldReconnect: false,
+      terminalStatus: 'logged_out',
+      errorCode: 'LOGGED_OUT',
+      reason: 'Dispositivo desvinculado no WhatsApp (401/516). Gere um novo pareamento.'
     };
   }
 
   if (statusCode === DisconnectReason.connectionReplaced) {
     return {
-      action: 'stop',
-      nextStatus: 'disconnected',
-      clearAuth: false,
-      errorCode: 'WA_CONNECTION_REPLACED',
-      reason: 'Conexão substituída por outra sessão com as mesmas credenciais.'
-    };
-  }
-
-  if (statusCode === DisconnectReason.multideviceMismatch) {
-    return {
-      action: 'error',
-      nextStatus: 'error',
-      clearAuth: false,
-      errorCode: 'WA_MULTIDEVICE_MISMATCH',
-      reason: 'Incompatibilidade multi-dispositivo reportada pelo servidor WhatsApp.'
+      statusCode,
+      action: 'stop_conflict',
+      clearCredentials: false,
+      shouldReconnect: false,
+      terminalStatus: 'error',
+      errorCode: 'CONNECTION_REPLACED',
+      reason: 'Sessão substituída por outra conexão ativa (440).'
     };
   }
 
   if (statusCode === DisconnectReason.forbidden) {
     return {
-      action: 'error',
-      nextStatus: 'error',
-      clearAuth: false,
-      errorCode: 'WA_FORBIDDEN',
-      reason: 'Acesso proibido pelo servidor WhatsApp (403).'
+      statusCode,
+      action: 'stop_forbidden',
+      clearCredentials: false,
+      shouldReconnect: false,
+      terminalStatus: 'error',
+      errorCode: 'FORBIDDEN',
+      reason: 'Acesso negado pelo servidor WhatsApp (403).'
+    };
+  }
+
+  if (statusCode === DisconnectReason.multideviceMismatch) {
+    return {
+      statusCode,
+      action: 'stop_multidevice_mismatch',
+      clearCredentials: false,
+      shouldReconnect: false,
+      terminalStatus: 'error',
+      errorCode: 'MULTIDEVICE_MISMATCH',
+      reason: 'Incompatibilidade multi-dispositivo detectada (411).'
     };
   }
 
   if (statusCode === DisconnectReason.restartRequired) {
     return {
+      statusCode,
       action: 'reconnect_immediate',
-      nextStatus: 'reconnecting',
-      clearAuth: false,
-      errorCode: 'WA_RESTART_REQUIRED',
-      reason: 'Reinício de stream solicitado pelo servidor WhatsApp (515).'
+      clearCredentials: false,
+      shouldReconnect: true,
+      terminalStatus: 'reconnecting',
+      errorCode: 'RESTART_REQUIRED',
+      reason: 'Reinício imediato de socket solicitado pelo WhatsApp (515).'
     };
   }
 
-  if (statusCode === DisconnectReason.timedOut && !hasRegisteredCreds) {
+  if (statusCode === DisconnectReason.badSession) {
     return {
-      action: 'qr_expired',
-      nextStatus: 'disconnected',
-      clearAuth: false,
-      errorCode: 'WA_QR_TIMEOUT',
-      reason: 'QR Code expirado sem leitura; gere um novo QR Code para conectar.'
-    };
-  }
-
-  if (!hasRegisteredCreds && statusCode === DisconnectReason.connectionClosed) {
-    return {
+      statusCode,
       action: 'reconnect_backoff',
-      nextStatus: 'reconnecting',
-      clearAuth: false,
-      errorCode: 'WA_CONNECTION_CLOSED',
-      reason: errorMessage || 'Conexão fechada antes da conclusão do pareamento.'
+      clearCredentials: false,
+      shouldReconnect: true,
+      terminalStatus: 'reconnecting',
+      errorCode: 'BAD_SESSION',
+      reason: 'Erro interno temporário do servidor WhatsApp (500). Tentando reconexão com backoff.'
+    };
+  }
+
+  if (statusCode === DisconnectReason.unavailableService) {
+    return {
+      statusCode,
+      action: 'reconnect_backoff',
+      clearCredentials: false,
+      shouldReconnect: true,
+      terminalStatus: 'reconnecting',
+      errorCode: 'UNAVAILABLE_SERVICE',
+      reason: 'Serviço WhatsApp temporariamente indisponível (503). Tentando reconexão.'
+    };
+  }
+
+  if (statusCode === DisconnectReason.connectionClosed) {
+    return {
+      statusCode,
+      action: 'reconnect_backoff',
+      clearCredentials: false,
+      shouldReconnect: true,
+      terminalStatus: 'reconnecting',
+      errorCode: 'CONNECTION_CLOSED',
+      reason: 'Conexão encerrada pelo servidor (428). Tentando reconectar.'
+    };
+  }
+
+  if (statusCode === DisconnectReason.connectionLost || statusCode === DisconnectReason.timedOut) {
+    return {
+      statusCode,
+      action: 'reconnect_backoff',
+      clearCredentials: false,
+      shouldReconnect: true,
+      terminalStatus: 'reconnecting',
+      errorCode: 'CONNECTION_LOST',
+      reason: rawMessage || 'Conexão perdida ou expirada (408). Tentando reconectar.'
     };
   }
 
   return {
+    statusCode,
     action: 'reconnect_backoff',
-    nextStatus: 'reconnecting',
-    clearAuth: false,
-    errorCode: statusCode ? `WA_${statusCode}` : 'WA_TRANSPORT_LOST',
-    reason: errorMessage || 'Conexão perdida com o WhatsApp; agendando reconexão automática.'
+    clearCredentials: false,
+    shouldReconnect: true,
+    terminalStatus: 'reconnecting',
+    errorCode: statusCode ? `DISCONNECT_${statusCode}` : 'TRANSIENT_DISCONNECT',
+    reason: rawMessage || 'Conexão interrompida. Agendando reconexão automática.'
   };
 }
 
 export class ReconnectionManager {
-  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly baseDelayMs: number;
+  private readonly maxDelayMs: number;
+  private readonly maxAttempts: number;
+  private readonly jitterRatio: number;
   private readonly attempts = new Map<string, number>();
-  private readonly policy: ReconnectionPolicyConfig;
+  private readonly timers = new Map<string, NodeJS.Timeout>();
 
-  constructor(policy: Partial<ReconnectionPolicyConfig> = {}) {
-    this.policy = { ...DEFAULT_POLICY, ...policy };
+  constructor(config: ReconnectionPolicyConfig = {}) {
+    this.baseDelayMs = config.baseDelayMs ?? 1500;
+    this.maxDelayMs = config.maxDelayMs ?? 30000;
+    this.maxAttempts = config.maxAttempts ?? 8;
+    this.jitterRatio = config.jitterRatio ?? 0.25;
   }
 
-  computeDelayMs(attempt: number, immediate = false, randomFn: () => number = Math.random): number {
-    if (immediate) return 250;
-    const exp = Math.min(
-      this.policy.maxDelayMs,
-      this.policy.baseDelayMs * Math.pow(2, Math.max(0, attempt - 1))
-    );
-    const spread = exp * this.policy.jitterRatio;
-    const offset = (randomFn() * 2 - 1) * spread;
-    return Math.max(100, Math.round(exp + offset));
+  getAttempt(instanceId: string): number {
+    return this.attempts.get(instanceId) ?? 0;
   }
 
-  getAttemptCount(instanceId: string): number {
-    return this.attempts.get(instanceId) || 0;
+  reset(instanceId: string): void {
+    this.cancelTimer(instanceId);
+    this.attempts.delete(instanceId);
   }
 
-  hasPendingTimer(instanceId: string): boolean {
-    return this.timers.has(instanceId);
-  }
-
-  getPendingCount(): number {
-    return this.timers.size;
-  }
-
-  cancel(instanceId: string): void {
+  cancelTimer(instanceId: string): void {
     const existing = this.timers.get(instanceId);
     if (existing) {
       clearTimeout(existing);
@@ -172,48 +190,63 @@ export class ReconnectionManager {
     }
   }
 
-  reset(instanceId: string): void {
-    this.cancel(instanceId);
-    this.attempts.delete(instanceId);
+  computeDelayMs(attempt: number, randomFn: () => number = Math.random): number {
+    const exponent = Math.max(0, attempt - 1);
+    const raw = Math.min(this.maxDelayMs, this.baseDelayMs * Math.pow(2, exponent));
+    const jitterWindow = raw * this.jitterRatio;
+    const offset = (randomFn() * 2 - 1) * jitterWindow;
+    return Math.max(50, Math.round(raw + offset));
   }
 
-  schedule(params: {
-    instanceId: string;
-    immediate?: boolean;
-    onTrigger: () => Promise<void> | void;
-    onExhausted: (attemptCount: number) => void;
-  }): { scheduled: boolean; attempt: number; delayMs: number } {
-    const { instanceId, immediate = false, onTrigger, onExhausted } = params;
-    this.cancel(instanceId);
+  evaluateAndSchedule(
+    instanceId: string,
+    classification: DisconnectClassification,
+    onReconnect: () => Promise<void> | void
+  ): {
+    scheduled: boolean;
+    attempt: number;
+    delayMs?: number;
+    exhausted: boolean;
+  } {
+    this.cancelTimer(instanceId);
 
-    const nextAttempt = (this.attempts.get(instanceId) || 0) + 1;
-    if (!immediate && nextAttempt > this.policy.maxAttempts) {
-      onExhausted(nextAttempt - 1);
-      return { scheduled: false, attempt: nextAttempt - 1, delayMs: 0 };
+    if (!classification.shouldReconnect) {
+      return { scheduled: false, attempt: this.getAttempt(instanceId), exhausted: false };
+    }
+
+    if (classification.action === 'reconnect_immediate') {
+      const currentAttempt = this.getAttempt(instanceId);
+      const timer = setTimeout(() => {
+        this.timers.delete(instanceId);
+        void onReconnect();
+      }, 0);
+      timer.unref?.();
+      this.timers.set(instanceId, timer);
+      return { scheduled: true, attempt: currentAttempt, delayMs: 0, exhausted: false };
+    }
+
+    const nextAttempt = this.getAttempt(instanceId) + 1;
+    if (nextAttempt > this.maxAttempts) {
+      return { scheduled: false, attempt: nextAttempt - 1, exhausted: true };
     }
 
     this.attempts.set(instanceId, nextAttempt);
-    const delayMs = this.computeDelayMs(nextAttempt, immediate);
-
+    const delayMs = this.computeDelayMs(nextAttempt);
     const timer = setTimeout(() => {
       this.timers.delete(instanceId);
-      void Promise.resolve(onTrigger()).catch(() => {
-        // Handler reports error via provider state/observability
-      });
+      void onReconnect();
     }, delayMs);
-
-    if (typeof (timer as any).unref === 'function') {
-      (timer as any).unref();
-    }
-
+    timer.unref?.();
     this.timers.set(instanceId, timer);
-    return { scheduled: true, attempt: nextAttempt, delayMs };
+
+    return { scheduled: true, attempt: nextAttempt, delayMs, exhausted: false };
   }
 
-  cancelAll(): void {
+  clearAll(): void {
     for (const timer of this.timers.values()) {
       clearTimeout(timer);
     }
     this.timers.clear();
+    this.attempts.clear();
   }
 }

@@ -1,10 +1,9 @@
+import type { EventEmitter } from 'events';
 import type {
   AnyMessageContent,
+  AuthenticationState,
   BaileysEventMap,
   ConnectionState,
-  Contact as BaileysContact,
-  MiscMessageGenerationOptions,
-  UserFacingSocketConfig,
   WAMessage,
   WAMessageKey,
   proto
@@ -16,21 +15,72 @@ import type {
   MessageType
 } from '../../types';
 
+export interface BaileysLogger {
+  level: string;
+  child(obj: Record<string, unknown>): BaileysLogger;
+  trace(obj: unknown, msg?: string): void;
+  debug(obj: unknown, msg?: string): void;
+  info(obj: unknown, msg?: string): void;
+  warn(obj: unknown, msg?: string): void;
+  error(obj: unknown, msg?: string): void;
+}
+
+export type PartialConnectionUpdate = Partial<ConnectionState>;
+
+export interface BaileysSocketAdapter {
+  readonly user?: {
+    id?: string;
+    name?: string;
+    lid?: string;
+  };
+  readonly ws?: {
+    isOpen?: boolean;
+    once?: (event: string, listener: (...args: unknown[]) => void) => void;
+    off?: (event: string, listener: (...args: unknown[]) => void) => void;
+  };
+  readonly ev: {
+    process(handler: (events: Partial<BaileysEventMap>) => Promise<void> | void): () => void;
+  };
+  requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>;
+  sendMessage(
+    jid: string,
+    content: AnyMessageContent,
+    options?: Record<string, unknown>
+  ): Promise<WAMessage | undefined>;
+  sendPresenceUpdate?: (type: string, toJid?: string) => Promise<void>;
+  waitForSocketOpen?: () => Promise<void>;
+  logout(msg?: string): Promise<void>;
+  end(error?: Error): Promise<void> | void;
+}
+
+export interface BaileysSocketFactoryParams {
+  instanceId: string;
+  attemptId: number;
+  auth: AuthenticationState;
+  logger: BaileysLogger;
+  getMessage: (key: WAMessageKey) => Promise<proto.IMessage | undefined>;
+}
+
+export type BaileysSocketFactory = (
+  params: BaileysSocketFactoryParams
+) => Promise<BaileysSocketAdapter> | BaileysSocketAdapter;
+
 export interface InstanceStateSnapshot {
   instanceId: string;
-  status: InstanceStatus;
   attemptId: number;
+  status: InstanceStatus;
+  phone?: string;
+  whatsappJid?: string;
+  profileName?: string;
   qrCode?: string;
   qrExpiresAt?: string;
   pairingCode?: string;
   pairingMethod?: 'qr' | 'pairing_code';
-  phone?: string;
-  whatsappJid?: string;
-  profileName?: string;
-  reconnectAttempt?: number;
-  errorCode?: string;
-  failureReason?: string;
   lastConnectedAt?: string;
+  failureReason?: string;
+  errorCode?: string;
+  reconnectAttempt: number;
+  hasRegisteredCredentials: boolean;
   updatedAt: string;
 }
 
@@ -41,55 +91,53 @@ export interface WhatsAppOutboundMessageInput {
   text?: string;
   mediaUrl?: string;
   fileName?: string;
+  campaignId?: string;
   interactiveData?: ChatMessage['interactiveData'];
   productData?: ChatMessage['productData'];
-  campaignId?: string;
-  localMessageId?: string;
 }
 
 export interface WhatsAppSendResult {
-  localMessageId: string;
+  message: ChatMessage;
   providerMessageId?: string;
   providerJid: string;
-  status: MessageStatus;
-  deliveryError?: string;
-  timestamp: string;
 }
 
 export interface WhatsAppInboundMessageEvent {
   instanceId: string;
-  providerMessageId: string;
+  providerMessageId?: string;
   chatJid: string;
-  senderJid: string;
   senderPhone?: string;
   displayPhone: string;
   pushName?: string;
-  isGroup: boolean;
-  fromMe: boolean;
-  type: MessageType;
   content: string;
+  type: MessageType;
   mediaUrl?: string;
   fileName?: string;
-  mimetype?: string;
   timestamp: string;
-  rawMessage?: proto.IMessage | null;
+  rawKey: WAMessageKey;
 }
 
 export interface DeliveryReceiptEvent {
   instanceId: string;
-  localMessageId?: string;
-  providerMessageId: string;
+  messageId?: string;
+  providerMessageId?: string;
   providerJid?: string;
   status: MessageStatus;
-  timestamp: string;
-  error?: string;
+  deliveryError?: string;
+  deliveredAt?: string;
+  readAt?: string;
   campaignId?: string;
 }
 
+export interface LidMappingEvent {
+  instanceId: string;
+  lid: string;
+  pn: string;
+}
+
 export interface ProviderLogEvent {
-  level: 'info' | 'warn' | 'error';
   instanceId?: string;
-  component: string;
+  level: 'info' | 'warn' | 'error';
   message: string;
   details?: Record<string, unknown>;
   timestamp: string;
@@ -99,47 +147,8 @@ export interface WhatsAppProviderEventMap {
   'instance.state': InstanceStateSnapshot;
   'message.inbound': WhatsAppInboundMessageEvent;
   'message.status': DeliveryReceiptEvent;
-  'lid.mapped': { instanceId: string; pn: string; lid: string };
+  'lid.mapped': LidMappingEvent;
   log: ProviderLogEvent;
-}
-
-export type BaileysSocketEventProcessor = (
-  handler: (events: Partial<BaileysEventMap>) => Promise<void> | void
-) => void;
-
-export interface BaileysSocketAdapter {
-  readonly user?: BaileysContact;
-  readonly ws?: {
-    isOpen?: boolean;
-    readyState?: number;
-  };
-  ev: {
-    process: BaileysSocketEventProcessor;
-  };
-  sendMessage(
-    jid: string,
-    content: AnyMessageContent,
-    options?: MiscMessageGenerationOptions
-  ): Promise<WAMessage | undefined>;
-  requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>;
-  end(error?: Error): void;
-  logout(msg?: string): Promise<void>;
-}
-
-export type BaileysSocketFactory = (config: UserFacingSocketConfig) => BaileysSocketAdapter;
-
-export interface ProviderMessagePersistence {
-  saveProviderMessage(params: {
-    instanceId: string;
-    providerMessageId: string;
-    remoteJid: string;
-    fromMe: boolean;
-    rawMessage: proto.IMessage;
-  }): Promise<void> | void;
-  getProviderMessage(
-    instanceId: string,
-    key: WAMessageKey
-  ): Promise<proto.IMessage | undefined> | proto.IMessage | undefined;
 }
 
 export interface OutboundMessageRecordStore {
@@ -152,65 +161,87 @@ export interface OutboundMessageRecordStore {
     content: string;
     mediaUrl?: string;
     fileName?: string;
+    campaignId?: string;
     interactiveData?: ChatMessage['interactiveData'];
     productData?: ChatMessage['productData'];
-    campaignId?: string;
-  }): Promise<ChatMessage> | ChatMessage;
-  updateMessageById(
-    id: string,
-    updates: Partial<ChatMessage>
-  ): Promise<ChatMessage | null> | ChatMessage | null;
+  }): ChatMessage;
+  updateMessageById(id: string, updates: Partial<ChatMessage>): ChatMessage | null;
   updateMessageByProviderKey(params: {
     instanceId: string;
     providerMessageId: string;
-    equivalentJids?: string[];
+    providerJid?: string;
+    alternativeJids?: string[];
     updates: Partial<ChatMessage>;
-  }): Promise<ChatMessage | null> | ChatMessage | null;
+  }): ChatMessage | null;
   findMessageByProviderKey(params: {
     instanceId: string;
     providerMessageId: string;
-    equivalentJids?: string[];
-  }): Promise<ChatMessage | null> | ChatMessage | null;
+    providerJid?: string;
+    alternativeJids?: string[];
+  }): ChatMessage | null;
+}
+
+export interface ProviderMessagePersistence {
+  saveProviderMessage(params: {
+    instanceId: string;
+    providerMessageId: string;
+    remoteJid: string;
+    fromMe: boolean;
+    rawMessage: proto.IMessage;
+  }): void;
+  getProviderMessage(
+    instanceId: string,
+    key: { id?: string | null; remoteJid?: string | null; fromMe?: boolean | null }
+  ): proto.IMessage | undefined;
 }
 
 export interface ConnectionAttemptResult {
   instanceId: string;
-  status: InstanceStatus;
   attemptId: number;
+  status: InstanceStatus;
 }
 
 export interface PairingCodeResult {
   instanceId: string;
-  status: InstanceStatus;
+  attemptId: number;
   pairingCode: string;
-  phoneNumber: string;
+  status: InstanceStatus;
+}
+
+export interface ReconnectionPolicyConfig {
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  maxAttempts?: number;
+  jitterRatio?: number;
 }
 
 export interface WhatsAppDiagnosticsSummary {
-  providers: ['baileys'];
   activeSockets: number;
   connectedInstances: number;
-  reconnectPendingCount: number;
-  metrics: {
-    totalConnectAttempts: number;
-    totalConnectionsOpened: number;
-    totalReconnectsScheduled: number;
-    totalMessagesSent: number;
-    totalMessagesFailed: number;
-    totalMessagesDeliveryUnknown: number;
-    totalReceiptsProcessed: number;
-  };
+  connectingInstances: number;
+  reconnectingInstances: number;
+  instances: Array<{
+    instanceId: string;
+    status: InstanceStatus;
+    attemptId: number;
+    reconnectAttempt: number;
+    phone?: string;
+    whatsappJid?: string;
+    hasRegisteredCredentials: boolean;
+    errorCode?: string;
+    failureReason?: string;
+  }>;
 }
 
-export interface IWhatsAppProvider {
+export interface IWhatsAppProvider extends EventEmitter {
   start(): Promise<void>;
   stop(): Promise<void>;
   connect(instanceId: string): Promise<ConnectionAttemptResult>;
   requestPairingCode(instanceId: string, phoneNumber: string): Promise<PairingCodeResult>;
-  disconnect(instanceId: string): Promise<InstanceStateSnapshot>;
+  disconnect(instanceId: string): Promise<void>;
   restart(instanceId: string): Promise<ConnectionAttemptResult>;
   removeInstance(instanceId: string): Promise<void>;
-  sendMessage(input: WhatsAppOutboundMessageInput): Promise<ChatMessage>;
+  sendMessage(input: WhatsAppOutboundMessageInput): Promise<WhatsAppSendResult>;
   getInstanceState(instanceId: string): InstanceStateSnapshot;
   getAllInstanceStates(): InstanceStateSnapshot[];
   getActiveSessionCount(): number;
@@ -219,12 +250,9 @@ export interface IWhatsAppProvider {
   on<K extends keyof WhatsAppProviderEventMap>(
     event: K,
     listener: (payload: WhatsAppProviderEventMap[K]) => void
-  ): void;
+  ): this;
   off<K extends keyof WhatsAppProviderEventMap>(
     event: K,
     listener: (payload: WhatsAppProviderEventMap[K]) => void
-  ): void;
+  ): this;
 }
-
-export type PartialConnectionUpdate = Partial<ConnectionState>;
-export type BaileysLogger = NonNullable<UserFacingSocketConfig['logger']>;

@@ -1,10 +1,9 @@
-import type { OpenedAuthSession } from './auth-storage';
+import type { InstanceAuthHandle } from './auth-storage';
 import type { BaileysSocketAdapter } from './types';
 
 export class ConnectionAttemptConflictError extends Error {
-  public readonly code = 'CONNECTION_ATTEMPT_IN_PROGRESS';
   constructor(instanceId: string) {
-    super(`Já existe uma tentativa de conexão em andamento para a instância ${instanceId}.`);
+    super(`Instância "${instanceId}" já possui uma tentativa de conexão em andamento.`);
     this.name = 'ConnectionAttemptConflictError';
   }
 }
@@ -12,51 +11,66 @@ export class ConnectionAttemptConflictError extends Error {
 export interface SessionOwner {
   instanceId: string;
   attemptId: number;
-  socket: BaileysSocketAdapter;
-  authHandle: OpenedAuthSession;
-  startedAt: number;
-  connectedAt?: number;
-  isPairingPending: boolean;
-  waiters: Array<{
-    resolve: () => void;
-    reject: (err: Error) => void;
-  }>;
-  socketReadyWaiters: Array<{
-    resolve: () => void;
-    reject: (err: Error) => void;
-  }>;
-  isSocketOpenForPairing: boolean;
+  authHandle?: InstanceAuthHandle;
+  socket?: BaileysSocketAdapter;
+  unsubscribeEvents?: () => void;
+  readyForPairing: boolean;
+  explicitDisconnect: boolean;
+  createdAt: number;
 }
 
+interface PairingWaiter {
+  attemptId: number;
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+const SOCKET_LOGOUT_TIMEOUT_MS = 3500;
+
 export class SessionManager {
+  private nextAttemptSeq = 0;
   private readonly owners = new Map<string, SessionOwner>();
-  private readonly attemptCounters = new Map<string, number>();
-  private readonly transitioning = new Set<string>();
+  private readonly connectingLock = new Set<string>();
+  private readonly pairingWaiters = new Map<string, PairingWaiter[]>();
 
-  allocateAttemptId(instanceId: string): number {
-    const next = (this.attemptCounters.get(instanceId) || 0) + 1;
-    this.attemptCounters.set(instanceId, next);
-    return next;
+  isConnecting(instanceId: string): boolean {
+    return this.connectingLock.has(instanceId);
   }
 
-  getCurrentAttemptId(instanceId: string): number {
-    return this.attemptCounters.get(instanceId) || 0;
-  }
-
-  isTransitioning(instanceId: string): boolean {
-    return this.transitioning.has(instanceId);
-  }
-
-  setTransitioning(instanceId: string, active: boolean): void {
-    if (active) {
-      this.transitioning.add(instanceId);
-    } else {
-      this.transitioning.delete(instanceId);
+  beginAttempt(instanceId: string, allowReplace = false): SessionOwner {
+    if (this.connectingLock.has(instanceId) && !allowReplace) {
+      throw new ConnectionAttemptConflictError(instanceId);
     }
+
+    this.connectingLock.add(instanceId);
+    const attemptId = ++this.nextAttemptSeq;
+    const owner: SessionOwner = {
+      instanceId,
+      attemptId,
+      readyForPairing: false,
+      explicitDisconnect: false,
+      createdAt: Date.now()
+    };
+
+    this.owners.set(instanceId, owner);
+    return owner;
+  }
+
+  releaseConnectLock(instanceId: string, attemptId?: number): void {
+    const owner = this.owners.get(instanceId);
+    if (attemptId !== undefined && owner && owner.attemptId !== attemptId) {
+      return;
+    }
+    this.connectingLock.delete(instanceId);
   }
 
   getOwner(instanceId: string): SessionOwner | undefined {
     return this.owners.get(instanceId);
+  }
+
+  getAllOwners(): SessionOwner[] {
+    return Array.from(this.owners.values());
   }
 
   isCurrentOwner(instanceId: string, attemptId: number): boolean {
@@ -64,121 +78,177 @@ export class SessionManager {
     return Boolean(owner && owner.attemptId === attemptId);
   }
 
-  setOwner(owner: SessionOwner): void {
-    this.owners.set(owner.instanceId, owner);
+  attachAuthHandle(instanceId: string, attemptId: number, authHandle: InstanceAuthHandle): boolean {
+    const owner = this.owners.get(instanceId);
+    if (!owner || owner.attemptId !== attemptId) {
+      return false;
+    }
+    owner.authHandle = authHandle;
+    return true;
+  }
+
+  attachSocket(
+    instanceId: string,
+    attemptId: number,
+    socket: BaileysSocketAdapter,
+    unsubscribeEvents?: () => void
+  ): boolean {
+    const owner = this.owners.get(instanceId);
+    if (!owner || owner.attemptId !== attemptId) {
+      return false;
+    }
+    owner.socket = socket;
+    owner.unsubscribeEvents = unsubscribeEvents;
+    if (socket.ws?.isOpen) {
+      this.markSocketReadyForPairing(instanceId, attemptId);
+    } else if (socket.ws?.once) {
+      socket.ws.once('open', () => {
+        this.markSocketReadyForPairing(instanceId, attemptId);
+      });
+    }
+    return true;
+  }
+
+  markExplicitDisconnect(instanceId: string, attemptId?: number): void {
+    const owner = this.owners.get(instanceId);
+    if (!owner) return;
+    if (attemptId !== undefined && owner.attemptId !== attemptId) return;
+    owner.explicitDisconnect = true;
   }
 
   markSocketReadyForPairing(instanceId: string, attemptId: number): void {
     const owner = this.owners.get(instanceId);
     if (!owner || owner.attemptId !== attemptId) return;
-    owner.isSocketOpenForPairing = true;
-    const waiters = owner.socketReadyWaiters.splice(0);
-    for (const w of waiters) {
-      w.resolve();
+    owner.readyForPairing = true;
+    const waiters = this.pairingWaiters.get(instanceId);
+    if (!waiters || waiters.length === 0) return;
+
+    const remaining: PairingWaiter[] = [];
+    for (const waiter of waiters) {
+      if (waiter.attemptId === attemptId) {
+        clearTimeout(waiter.timer);
+        waiter.resolve();
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    if (remaining.length > 0) {
+      this.pairingWaiters.set(instanceId, remaining);
+    } else {
+      this.pairingWaiters.delete(instanceId);
     }
   }
 
-  waitForSocketReady(instanceId: string, attemptId: number, timeoutMs = 15000): Promise<void> {
+  rejectPairingWaiters(instanceId: string, reason: string, attemptId?: number): void {
+    const waiters = this.pairingWaiters.get(instanceId);
+    if (!waiters || waiters.length === 0) return;
+
+    const remaining: PairingWaiter[] = [];
+    for (const waiter of waiters) {
+      if (attemptId === undefined || waiter.attemptId === attemptId) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(reason));
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    if (remaining.length > 0) {
+      this.pairingWaiters.set(instanceId, remaining);
+    } else {
+      this.pairingWaiters.delete(instanceId);
+    }
+  }
+
+  waitForPairingReadiness(
+    instanceId: string,
+    attemptId: number,
+    timeoutMs = 15000
+  ): Promise<void> {
     const owner = this.owners.get(instanceId);
     if (!owner || owner.attemptId !== attemptId) {
-      return Promise.reject(new Error('Sessão encerrada antes de abrir conexão para pareamento.'));
+      return Promise.reject(new Error('Tentativa de conexão não é mais proprietária da sessão.'));
     }
-    if (owner.isSocketOpenForPairing || owner.socket.ws?.isOpen) {
+
+    if (owner.readyForPairing || owner.socket?.ws?.isOpen) {
+      owner.readyForPairing = true;
       return Promise.resolve();
     }
 
-    return new Promise((resolve, reject) => {
+    return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const current = this.owners.get(instanceId);
-        if (current) {
-          current.socketReadyWaiters = current.socketReadyWaiters.filter((w) => w !== waiter);
+        const list = this.pairingWaiters.get(instanceId) || [];
+        const filtered = list.filter((item) => item.timer !== timer);
+        if (filtered.length > 0) {
+          this.pairingWaiters.set(instanceId, filtered);
+        } else {
+          this.pairingWaiters.delete(instanceId);
         }
-        reject(new Error('Tempo limite aguardando abertura do socket para gerar código de pareamento.'));
+        reject(new Error('Tempo limite aguardando socket Noise/WebSocket ficar pronto para pareamento.'));
       }, timeoutMs);
+      timer.unref?.();
 
-      const waiter = {
-        resolve: () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        reject: (err: Error) => {
-          clearTimeout(timer);
-          reject(err);
-        }
-      };
-
-      owner.socketReadyWaiters.push(waiter);
+      const waiters = this.pairingWaiters.get(instanceId) || [];
+      waiters.push({ attemptId, resolve, reject, timer });
+      this.pairingWaiters.set(instanceId, waiters);
     });
-  }
-
-  markConnected(instanceId: string, attemptId: number): void {
-    const owner = this.owners.get(instanceId);
-    if (!owner || owner.attemptId !== attemptId) return;
-    owner.connectedAt = Date.now();
-    owner.isPairingPending = false;
-    const waiters = owner.waiters.splice(0);
-    for (const w of waiters) {
-      w.resolve();
-    }
   }
 
   async retireOwner(
     instanceId: string,
-    reason = 'Sessão encerrada ou substituída',
-    options: { callLogout?: boolean } = {}
+    options: {
+      expectedAttemptId?: number;
+      callLogout?: boolean;
+      closeAuth?: boolean;
+      rejectReason?: string;
+    } = {}
   ): Promise<void> {
     const owner = this.owners.get(instanceId);
-    if (!owner) return;
+    if (!owner) {
+      this.connectingLock.delete(instanceId);
+      return;
+    }
+    if (options.expectedAttemptId !== undefined && owner.attemptId !== options.expectedAttemptId) {
+      return;
+    }
 
     this.owners.delete(instanceId);
-    // Bump attempt counter so any asynchronous callbacks from retired socket are rejected immediately
-    this.allocateAttemptId(instanceId);
-
-    const err = new Error(reason);
-    for (const waiter of owner.waiters.splice(0)) {
-      waiter.reject(err);
-    }
-    for (const waiter of owner.socketReadyWaiters.splice(0)) {
-      waiter.reject(err);
-    }
+    this.connectingLock.delete(instanceId);
+    this.rejectPairingWaiters(
+      instanceId,
+      options.rejectReason || 'Sessão encerrada antes da conclusão do pareamento.',
+      owner.attemptId
+    );
 
     try {
+      owner.unsubscribeEvents?.();
+    } catch {
+      // Ignore listener teardown errors.
+    }
+
+    if (owner.socket) {
       if (options.callLogout) {
-        await Promise.race([
-          owner.socket.logout(reason),
-          new Promise<void>((resolve) => setTimeout(resolve, 4000))
-        ]);
+        try {
+          await Promise.race([
+            owner.socket.logout(),
+            new Promise<void>((resolve) => setTimeout(resolve, SOCKET_LOGOUT_TIMEOUT_MS).unref?.())
+          ]);
+        } catch {
+          // Socket may already be closed; proceed to end() and auth close.
+        }
       }
-    } catch {
-      // Fall through to end socket cleanly
+      try {
+        await Promise.resolve(owner.socket.end(undefined));
+      } catch {
+        // Ignore end errors on already closed socket.
+      }
     }
 
-    try {
-      owner.socket.end(undefined);
-    } catch {
-      // Ignore already closed socket
+    if (options.closeAuth !== false && owner.authHandle) {
+      try {
+        await owner.authHandle.close();
+      } catch {
+        // Ignore close errors.
+      }
     }
-
-    try {
-      await owner.authHandle.close();
-    } catch {
-      // Ignore close errors during cleanup
-    }
-  }
-
-  getActiveCount(): number {
-    return this.owners.size;
-  }
-
-  getConnectedCount(): number {
-    let count = 0;
-    for (const owner of this.owners.values()) {
-      if (owner.connectedAt) count++;
-    }
-    return count;
-  }
-
-  getAllInstanceIds(): string[] {
-    return Array.from(this.owners.keys());
   }
 }

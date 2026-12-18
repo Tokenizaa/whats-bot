@@ -1,98 +1,65 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import {
-  InvalidRecipientError,
-  RecipientResolver,
   extractOwnPhoneFromJid,
+  InvalidRecipientError,
+  isIgnoredWhatsAppJid,
   normalizePhoneInputToPnJid,
-  parseWhatsAppJid
+  parseWhatsAppJid,
+  RecipientResolver
 } from './recipient-resolver';
 
-test('RecipientResolver: normalizes PN numbers and legacy @c.us JIDs accurately', () => {
-  assert.equal(normalizePhoneInputToPnJid('+55 (11) 99887-7665'), '5511998877665@s.whatsapp.net');
-  assert.equal(extractOwnPhoneFromJid('5511998877665:12@s.whatsapp.net'), '5511998877665');
+describe('RecipientResolver (PN, LID, grupos e JIDs alternativos)', () => {
+  it('normaliza telefones e @c.us para @s.whatsapp.net e rejeita rótulo visual LID:', () => {
+    assert.equal(normalizePhoneInputToPnJid('+55 (11) 98765-4321'), '5511987654321@s.whatsapp.net');
+    assert.equal(normalizePhoneInputToPnJid('5511987654321@c.us'), '5511987654321@s.whatsapp.net');
+    assert.equal(normalizePhoneInputToPnJid('12036301928374@g.us'), '12036301928374@g.us');
+    assert.equal(normalizePhoneInputToPnJid('104958382910@lid'), '104958382910@lid');
 
-  const legacy = parseWhatsAppJid('5511998877665@c.us');
-  assert.equal(legacy.kind, 'pn');
-  assert.equal(legacy.normalized, '5511998877665@s.whatsapp.net');
-});
-
-test('RecipientResolver: preserves @lid identities without fabricating PN digits', () => {
-  const resolver = new RecipientResolver();
-
-  const resolved = resolver.resolveInboundIdentity({
-    id: 'm-1',
-    remoteJid: '234567890123456:4@lid',
-    fromMe: false
+    assert.throws(() => normalizePhoneInputToPnJid('LID:104958382910'), InvalidRecipientError);
+    assert.throws(() => normalizePhoneInputToPnJid('12345'), InvalidRecipientError);
   });
 
-  assert.ok(resolved);
-  assert.equal(resolved.chatJid, '234567890123456@lid');
-  assert.equal(resolved.isGroup, false);
-  assert.equal(resolved.senderPhone, undefined);
-  assert.equal(resolved.displayPhone, 'LID:234567890123456');
-});
+  it('extrai número próprio apenas de PN e filtra broadcast/newsletter', () => {
+    assert.equal(extractOwnPhoneFromJid('5511999990000:12@s.whatsapp.net'), '5511999990000');
+    assert.equal(extractOwnPhoneFromJid('889911223344@lid'), undefined);
 
-test('RecipientResolver: maps remoteJidAlt PN <-> LID bidirectionally and matches equivalence', () => {
-  const resolver = new RecipientResolver();
-
-  const resolved = resolver.resolveInboundIdentity({
-    id: 'm-2',
-    remoteJid: '123456789012345@lid',
-    remoteJidAlt: '5511991122334@s.whatsapp.net',
-    fromMe: false
+    assert.equal(isIgnoredWhatsAppJid('status@broadcast'), true);
+    assert.equal(isIgnoredWhatsAppJid('120363123456@newsletter'), true);
+    assert.equal(isIgnoredWhatsAppJid('5511999990000@s.whatsapp.net'), false);
+    assert.equal(parseWhatsAppJid('5511999990000:4@s.whatsapp.net').normalized, '5511999990000@s.whatsapp.net');
   });
 
-  assert.ok(resolved);
-  assert.equal(resolved.chatJid, '123456789012345@lid');
-  assert.equal(resolved.pnJid, '5511991122334@s.whatsapp.net');
-  assert.equal(resolved.senderPhone, '5511991122334');
-  assert.equal(resolved.displayPhone, '5511991122334');
+  it('aprende mapeamento LID<->PN sem sintetizar número fictício a partir de LID', () => {
+    const resolver = new RecipientResolver();
 
-  assert.equal(
-    resolver.areEquivalent('123456789012345@lid', '5511991122334@s.whatsapp.net'),
-    true
-  );
-  assert.equal(
-    resolver.getMappedPnForLid('123456789012345@lid'),
-    '5511991122334@s.whatsapp.net'
-  );
-});
+    // Sem mapeamento prévio, LID inbound mantém senderPhone indefinido
+    const unmapped = resolver.resolveInboundIdentity('inst-1', {
+      remoteJid: '998877665544@lid',
+      id: 'm1',
+      fromMe: false
+    });
+    assert.ok(unmapped);
+    assert.equal(unmapped.chatJid, '998877665544@lid');
+    assert.equal(unmapped.senderPhone, undefined);
+    assert.equal(unmapped.displayPhone, '998877665544');
 
-test('RecipientResolver: classifies groups and ignores broadcast/newsletter JIDs', () => {
-  const resolver = new RecipientResolver();
+    // Aprende via remoteJidAlt e resolve outbound @lid -> @s.whatsapp.net
+    const mappedInbound = resolver.resolveInboundIdentity('inst-1', {
+      remoteJid: '998877665544@lid',
+      remoteJidAlt: '5511988887777@s.whatsapp.net',
+      id: 'm2',
+      fromMe: false
+    });
+    assert.ok(mappedInbound);
+    assert.equal(mappedInbound.chatJid, '5511988887777@s.whatsapp.net');
+    assert.equal(mappedInbound.senderPhone, '5511988887777');
 
-  const group = resolver.resolveInboundIdentity({
-    id: 'm-grp',
-    remoteJid: '120363025555123456@g.us',
-    participant: '5511988776655@s.whatsapp.net',
-    fromMe: false
-  });
-
-  assert.ok(group);
-  assert.equal(group.isGroup, true);
-  assert.equal(group.chatJid, '120363025555123456@g.us');
-  assert.equal(group.senderJid, '5511988776655@s.whatsapp.net');
-  assert.equal(group.senderPhone, '5511988776655');
-
-  assert.equal(
-    resolver.resolveInboundIdentity({ id: 'b-1', remoteJid: 'status@broadcast' }),
-    null
-  );
-  assert.equal(
-    resolver.resolveInboundIdentity({ id: 'n-1', remoteJid: '120363000000000000@newsletter' }),
-    null
-  );
-});
-
-test('RecipientResolver: rejects invalid outbound targets including bare LID: labels', () => {
-  const resolver = new RecipientResolver();
-
-  assert.throws(() => resolver.resolveOutboundTarget('LID:1234567890'), InvalidRecipientError);
-  assert.throws(() => resolver.resolveOutboundTarget('status@broadcast'), InvalidRecipientError);
-  assert.throws(() => resolver.resolveOutboundTarget('123'), InvalidRecipientError);
-  assert.deepEqual(resolver.resolveOutboundTarget('998877665544@lid'), {
-    jid: '998877665544@lid',
-    kind: 'lid'
+    const outbound = resolver.resolveOutboundTarget('inst-1', '998877665544@lid');
+    assert.equal(outbound.targetJid, '5511988887777@s.whatsapp.net');
+    assert.equal(
+      resolver.areEquivalentForInstance('inst-1', '998877665544@lid', '5511988887777@s.whatsapp.net'),
+      true
+    );
   });
 });

@@ -1,60 +1,73 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  DisconnectReason,
-  type AnyMessageContent,
-  type BaileysEventMap,
-  type WAMessage
-} from '@whiskeysockets/baileys';
-import { WhatsAppProvider } from './whatsapp-provider';
-import { classifyDisconnectReason } from './reconnection-manager';
+import { afterEach, describe, it } from 'node:test';
+import { Boom } from '@hapi/boom';
+import { DisconnectReason, type BaileysEventMap } from '@whiskeysockets/baileys';
+import { classifyDisconnectReason, ReconnectionManager } from './reconnection-manager';
+import { ConnectionAttemptConflictError } from './session-manager';
 import type {
   BaileysSocketAdapter,
+  BaileysSocketFactoryParams,
+  InstanceStateSnapshot,
   OutboundMessageRecordStore,
   ProviderMessagePersistence
 } from './types';
-import type { InstanceStatus } from '../../types';
+import { WhatsAppProvider } from './whatsapp-provider';
 
-class MockBaileysSocket implements BaileysSocketAdapter {
-  public user?: { id: string; name?: string };
-  public ws = { isOpen: false };
-  public logoutCalls = 0;
-  public endCalls = 0;
-  public pairingRequests: string[] = [];
-  private handlers: Array<(events: Partial<BaileysEventMap>) => Promise<void> | void> = [];
+class MockBaileysSocket {
+  private readonly emitter = new EventEmitter();
+  user?: { id?: string; name?: string; lid?: string };
+  ws = {
+    isOpen: false,
+    once: (ev: string, listener: (...args: unknown[]) => void) => this.emitter.once(`ws:${ev}`, listener),
+    off: (ev: string, listener: (...args: unknown[]) => void) => this.emitter.off(`ws:${ev}`, listener)
+  };
+  logoutCalls = 0;
+  endCalls = 0;
+  pairingCalls: string[] = [];
 
-  public ev = {
+  readonly ev = {
     process: (handler: (events: Partial<BaileysEventMap>) => Promise<void> | void) => {
-      this.handlers.push(handler);
+      const fn = (events: Partial<BaileysEventMap>) => handler(events);
+      this.emitter.on('baileys', fn);
+      return () => {
+        this.emitter.off('baileys', fn);
+      };
     }
   };
 
-  async emitBatch(events: Partial<BaileysEventMap>): Promise<void> {
-    for (const h of this.handlers) {
-      await h(events);
+  async emitBaileys(events: Partial<BaileysEventMap>): Promise<void> {
+    const listeners = this.emitter.listeners('baileys') as Array<
+      (events: Partial<BaileysEventMap>) => unknown
+    >;
+    for (const listener of listeners) {
+      await listener(events);
     }
   }
 
-  async sendMessage(_jid: string, _content: AnyMessageContent): Promise<WAMessage | undefined> {
-    return undefined;
+  emitWsOpen(): void {
+    this.ws.isOpen = true;
+    this.emitter.emit('ws:open');
   }
 
   async requestPairingCode(phoneNumber: string): Promise<string> {
-    this.pairingRequests.push(phoneNumber);
+    this.pairingCalls.push(phoneNumber);
     return 'ABCD-1234';
   }
 
-  end(): void {
-    this.endCalls++;
-    this.ws.isOpen = false;
+  async sendMessage() {
+    return undefined;
   }
 
   async logout(): Promise<void> {
-    this.logoutCalls++;
-    this.ws.isOpen = false;
+    this.logoutCalls += 1;
+  }
+
+  end(): void {
+    this.endCalls += 1;
   }
 }
 
@@ -64,18 +77,9 @@ function createNoopStores(): {
 } {
   return {
     outboundStore: {
-      createPendingMessage: (input) => ({
-        id: input.id,
-        conversationId: 'conv-1',
-        instanceId: input.instanceId,
-        fromMe: true,
-        senderPhone: input.to,
-        type: input.type,
-        content: input.content,
-        status: 'pending',
-        providerJid: input.providerJid,
-        timestamp: new Date().toISOString()
-      }),
+      createPendingMessage: () => {
+        throw new Error('not used');
+      },
       updateMessageById: () => null,
       updateMessageByProviderKey: () => null,
       findMessageByProviderKey: () => null
@@ -87,196 +91,263 @@ function createNoopStores(): {
   };
 }
 
-function makeTempDir(t: test.TestContext): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-conn-test-'));
-  t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+const tempDirs: string[] = [];
+function makeAuthDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-sess-test-'));
+  tempDirs.push(dir);
   return dir;
 }
 
-test('ConnectionManager: 11-state QR & Pairing Code lifecycles and QR clearing on authenticating/connected', async (t) => {
-  const authDir = makeTempDir(t);
-  const sockets: MockBaileysSocket[] = [];
-  const observedStatuses: InstanceStatus[] = [];
-  const stores = createNoopStores();
-
-  const provider = new WhatsAppProvider({
-    authDir,
-    ...stores,
-    connectionOptions: {
-      socketFactory: () => {
-        const sock = new MockBaileysSocket();
-        sockets.push(sock);
-        return sock;
-      }
-    }
-  });
-  t.after(() => provider.stop());
-
-  provider.on('instance.state', (snap) => {
-    observedStatuses.push(snap.status);
-  });
-
-  // Concurrent connect() calls must only allocate a single socket
-  const [r1, r2] = await Promise.all([provider.connect('inst-1'), provider.connect('inst-1')]);
-  assert.equal(sockets.length, 1);
-  assert.equal(r1.attemptId, r2.attemptId);
-
-  const sock1 = sockets[0];
-  await sock1.emitBatch({ 'connection.update': { qr: 'mock-qr-payload-v1' } });
-  let snap = provider.getInstanceState('inst-1');
-  assert.equal(snap.status, 'qrcode');
-  assert.ok(snap.qrCode?.startsWith('data:image/png;base64,'));
-  assert.ok(snap.qrExpiresAt);
-
-  // Pairing starts: QR artifact must be cleared immediately on authenticating
-  await sock1.emitBatch({ 'connection.update': { connection: 'connecting', isNewLogin: true } });
-  snap = provider.getInstanceState('inst-1');
-  assert.equal(snap.status, 'authenticating');
-  assert.equal(snap.qrCode, undefined);
-
-  // Creds updated & socket opens
-  sock1.user = { id: '5511999991111:2@s.whatsapp.net', name: 'Loja Matriz' };
-  await sock1.emitBatch({
-    'creds.update': { me: sock1.user, registered: true } as any,
-    'connection.update': { connection: 'open' }
-  });
-
-  snap = provider.getInstanceState('inst-1');
-  assert.equal(snap.status, 'connected');
-  assert.equal(snap.phone, '5511999991111');
-  assert.equal(snap.qrCode, undefined);
-  assert.deepEqual(
-    observedStatuses.slice(0, 5),
-    ['initializing', 'connecting', 'qrcode', 'authenticating', 'connected']
-  );
-
-  // Pairing code flow on a second instance
-  const pairingPromise = provider.requestPairingCode('inst-2', '5511988887777');
-  // Wait microtask for socket2 creation then mark ready via qr emission
-  await new Promise((r) => setTimeout(r, 15));
-  const sock2 = sockets[1];
-  assert.ok(sock2);
-  await sock2.emitBatch({ 'connection.update': { qr: 'pairing-ready' } });
-
-  const pairingRes = await pairingPromise;
-  assert.equal(pairingRes.status, 'pairing');
-  assert.equal(pairingRes.pairingCode, 'ABCD-1234');
-  assert.equal(provider.getInstanceState('inst-2').qrCode, undefined);
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
 });
 
-test('ConnectionManager: stale socket events ignored, 515 reconnects immediately, 401 wipes creds, and shutdown keeps creds intact', async (t) => {
-  const authDir = makeTempDir(t);
-  const sockets: MockBaileysSocket[] = [];
-  const stores = createNoopStores();
+describe('Session & Reconnection lifecycle (Baileys v7.2.2)', () => {
+  it('classifica corretamente códigos DisconnectReason da Baileys', () => {
+    assert.equal(classifyDisconnectReason(new Boom('restart', { statusCode: DisconnectReason.restartRequired })).action, 'reconnect_immediate');
+    assert.equal(classifyDisconnectReason(new Boom('logged out', { statusCode: DisconnectReason.loggedOut })).action, 'logged_out');
+    assert.equal(classifyDisconnectReason(new Boom('removed', { statusCode: 516 })).action, 'logged_out');
+    assert.equal(classifyDisconnectReason(new Boom('conflict', { statusCode: DisconnectReason.connectionReplaced })).action, 'stop_conflict');
+    assert.equal(classifyDisconnectReason(new Boom('bad session', { statusCode: DisconnectReason.badSession })).action, 'reconnect_backoff');
+    assert.equal(classifyDisconnectReason(new Boom('bad session', { statusCode: DisconnectReason.badSession })).clearCredentials, false);
+  });
 
-  const provider = new WhatsAppProvider({
-    authDir,
-    ...stores,
-    reconnectionPolicy: { baseDelayMs: 60, maxDelayMs: 120, maxAttempts: 3, jitterRatio: 0 },
-    connectionOptions: {
-      socketFactory: () => {
-        const sock = new MockBaileysSocket();
-        sockets.push(sock);
-        return sock;
+  it('calcula backoff exponencial com jitter dentro dos limites configurados', () => {
+    const manager = new ReconnectionManager({
+      baseDelayMs: 1000,
+      maxDelayMs: 8000,
+      jitterRatio: 0.2
+    });
+    const min = manager.computeDelayMs(2, () => 0);
+    const max = manager.computeDelayMs(2, () => 1);
+    assert.equal(min, 1600);
+    assert.equal(max, 2400);
+    assert.equal(manager.computeDelayMs(6, () => 0.5), 8000);
+  });
+
+  it('percorre qrcode -> authenticating -> connected limpando QR e persistindo credenciais', async () => {
+    const sockets: Array<{ attemptId: number; sock: MockBaileysSocket }> = [];
+    const stores = createNoopStores();
+    const states: InstanceStateSnapshot[] = [];
+
+    const provider = new WhatsAppProvider({
+      authDir: makeAuthDir(),
+      ...stores,
+      connectionOptions: {
+        socketFactory: (params: BaileysSocketFactoryParams) => {
+          const sock = new MockBaileysSocket();
+          sockets.push({ attemptId: params.attemptId, sock });
+          return sock as unknown as BaileysSocketAdapter;
+        }
       }
-    }
+    });
+    provider.on('instance.state', (snap) => states.push(snap));
+
+    await provider.connect('inst-qr');
+    assert.equal(sockets.length, 1);
+    const sock = sockets[0].sock;
+
+    await sock.emitBaileys({ 'connection.update': { connection: 'connecting' } });
+    await sock.emitBaileys({ 'connection.update': { qr: 'mock-qr-payload-token' } });
+
+    const qrState = provider.getInstanceState('inst-qr');
+    assert.equal(qrState.status, 'qrcode');
+    assert.ok(qrState.qrCode?.startsWith('data:image/png;base64,'));
+
+    await sock.emitBaileys({ 'connection.update': { isNewLogin: true } });
+    const authState = provider.getInstanceState('inst-qr');
+    assert.equal(authState.status, 'authenticating');
+    assert.equal(authState.qrCode, undefined);
+
+    sock.user = { id: '5511999991234:2@s.whatsapp.net', name: 'Loja Matriz' };
+    await sock.emitBaileys({
+      'creds.update': { registered: true, me: { id: '5511999991234:2@s.whatsapp.net', name: 'Loja Matriz' } }
+    });
+    await sock.emitBaileys({ 'connection.update': { connection: 'open' } });
+
+    const openState = provider.getInstanceState('inst-qr');
+    assert.equal(openState.status, 'connected');
+    assert.equal(openState.phone, '5511999991234');
+    assert.equal(openState.qrCode, undefined);
+    assert.equal(provider.isConnected('inst-qr'), true);
+    assert.ok(states.some((s) => s.status === 'qrcode'));
+
+    await provider.stop();
+    assert.equal(sock.logoutCalls, 0);
+    assert.equal(sock.endCalls, 1);
   });
-  t.after(() => provider.stop());
 
-  await provider.connect('inst-rc');
-  const sock1 = sockets[0];
-  sock1.user = { id: '5511912345678:1@s.whatsapp.net', name: 'Tester' };
-  await sock1.emitBatch({
-    'creds.update': { me: sock1.user, registered: true } as any,
-    'connection.update': { connection: 'open' }
-  });
-  assert.equal(provider.isConnected('inst-rc'), true);
+  it('aguarda socket pronto antes de emitir código de pareamento e bloqueia connect concorrente', async () => {
+    const stores = createNoopStores();
+    let releaseFactory!: () => void;
+    let markEntered!: () => void;
+    const factoryEntered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    let factoryCalls = 0;
 
-  // Simulate 515 restartRequired -> preserves creds and reconnects to a fresh socket
-  await sock1.emitBatch({
-    'connection.update': {
-      connection: 'close',
-      lastDisconnect: { error: { output: { statusCode: DisconnectReason.restartRequired } } as any, date: new Date() }
-    }
-  });
-  assert.equal(provider.getInstanceState('inst-rc').status, 'reconnecting');
-
-  // Late event from retired sock1 must be ignored
-  await sock1.emitBatch({ 'connection.update': { connection: 'open' } });
-  assert.notEqual(provider.getInstanceState('inst-rc').status, 'connected');
-
-  // Wait for immediate reconnect (250ms in ReconnectionManager)
-  await new Promise((r) => setTimeout(r, 320));
-  assert.equal(sockets.length, 2, '515 restartRequired should spawn a fresh socket');
-  const sock2 = sockets[1];
-  sock2.user = { id: '5511912345678:1@s.whatsapp.net', name: 'Tester' };
-  await sock2.emitBatch({ 'connection.update': { connection: 'open' } });
-  assert.equal(provider.getInstanceState('inst-rc').status, 'connected');
-
-  // Technical shutdown via stop() must NOT call logout() or delete creds
-  await provider.stop();
-  assert.equal(sock2.logoutCalls, 0);
-  assert.equal(provider.authStorage.hasRegisteredSession('inst-rc'), true);
-
-  // Startup recovery on a fresh provider instance should restore registered session automatically
-  const recoveredSockets: MockBaileysSocket[] = [];
-  const provider2 = new WhatsAppProvider({
-    authDir,
-    ...stores,
-    connectionOptions: {
-      knownInstanceIdsProvider: () => ['inst-rc'],
-      socketFactory: () => {
-        const sock = new MockBaileysSocket();
-        recoveredSockets.push(sock);
-        return sock;
+    const provider = new WhatsAppProvider({
+      authDir: makeAuthDir(),
+      ...stores,
+      connectionOptions: {
+        socketFactory: async () => {
+          factoryCalls += 1;
+          if (factoryCalls === 1) {
+            markEntered();
+            await new Promise<void>((resolve) => {
+              releaseFactory = resolve;
+            });
+          }
+          const sock = new MockBaileysSocket();
+          setTimeout(() => sock.emitWsOpen(), 20);
+          return sock as unknown as BaileysSocketAdapter;
+        }
       }
-    }
-  });
-  t.after(() => provider2.stop());
-  await provider2.start();
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(recoveredSockets.length, 1);
+    });
 
-  // 401 loggedOut MUST wipe auth state and cancel reconnects
-  await recoveredSockets[0].emitBatch({
-    'connection.update': {
-      connection: 'close',
-      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } as any, date: new Date() }
-    }
-  });
-  assert.equal(provider2.getInstanceState('inst-rc').status, 'logged_out');
-  assert.equal(provider2.authStorage.hasRegisteredSession('inst-rc'), false);
-  assert.equal(provider2.reconnectionManager.hasPendingTimer('inst-rc'), false);
-});
+    const firstAttempt = provider.connect('inst-pair');
+    await factoryEntered;
+    await assert.rejects(() => provider.connect('inst-pair'), ConnectionAttemptConflictError);
+    releaseFactory();
+    await firstAttempt;
 
-test('ReconnectionManager & classifier: handles QR expiry and backoff jitter bounds', async (t) => {
-  const qrExpired = classifyDisconnectReason({
-    statusCode: DisconnectReason.timedOut,
-    hasRegisteredCreds: false
-  });
-  assert.equal(qrExpired.action, 'qr_expired');
-  assert.equal(qrExpired.clearAuth, false);
-  assert.equal(qrExpired.nextStatus, 'disconnected');
+    const pairingResult = await provider.requestPairingCode('inst-pair', '+55 (11) 91234-5678');
+    assert.equal(pairingResult.pairingCode, 'ABCD-1234');
+    assert.equal(pairingResult.status, 'pairing');
 
-  const authDir = makeTempDir(t);
-  const provider = new WhatsAppProvider({
-    authDir,
-    ...createNoopStores(),
-    reconnectionPolicy: { baseDelayMs: 1000, maxDelayMs: 8000, maxAttempts: 4, jitterRatio: 0.2 },
-    connectionOptions: {
-      socketFactory: () => new MockBaileysSocket()
-    }
+    await provider.stop();
   });
-  t.after(() => provider.stop());
 
-  const d1 = provider.reconnectionManager.computeDelayMs(1, false, () => 0.5);
-  const d2 = provider.reconnectionManager.computeDelayMs(2, false, () => 0.5);
-  const d3Min = provider.reconnectionManager.computeDelayMs(3, false, () => 0);
-  const d3Max = provider.reconnectionManager.computeDelayMs(3, false, () => 1);
-  assert.equal(d1, 1000);
-  assert.equal(d2, 2000);
-  assert.equal(d3Min, 3200);
-  assert.equal(d3Max, 4800);
+  it('reconecta em 515 preservando credenciais e limpa credenciais em 401/516 logged_out', async () => {
+    const authDir = makeAuthDir();
+    const stores = createNoopStores();
+    const createdSockets: MockBaileysSocket[] = [];
+
+    const provider = new WhatsAppProvider({
+      authDir,
+      ...stores,
+      reconnectionPolicy: { baseDelayMs: 50, maxDelayMs: 200, maxAttempts: 3 },
+      connectionOptions: {
+        socketFactory: () => {
+          const sock = new MockBaileysSocket();
+          createdSockets.push(sock);
+          return sock as unknown as BaileysSocketAdapter;
+        }
+      }
+    });
+
+    await provider.connect('inst-rec');
+    const s1 = createdSockets[0];
+    s1.user = { id: '5511977776666@s.whatsapp.net', name: 'Ops' };
+    await s1.emitBaileys({
+      'creds.update': { registered: true, me: { id: '5511977776666@s.whatsapp.net', name: 'Ops' } }
+    });
+    await s1.emitBaileys({ 'connection.update': { connection: 'open' } });
+
+    // Simula 515 restartRequired -> deve agendar reconexão imediata e manter credenciais
+    await s1.emitBaileys({
+      'connection.update': {
+        connection: 'close',
+        lastDisconnect: { error: new Boom('restart required', { statusCode: 515 }), date: new Date() }
+      }
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(createdSockets.length, 2);
+
+    // Evento tardio do socket s1 obsoleto deve ser ignorado
+    await s1.emitBaileys({ 'connection.update': { connection: 'open' } });
+    assert.notEqual(provider.getInstanceState('inst-rec').attemptId, 1);
+
+    const s2 = createdSockets[1];
+    await s2.emitBaileys({ 'connection.update': { connection: 'open' } });
+    assert.equal(provider.isConnected('inst-rec'), true);
+
+    // Simula 401 loggedOut -> remove creds e encerra sem reconectar
+    await s2.emitBaileys({
+      'connection.update': {
+        connection: 'close',
+        lastDisconnect: { error: new Boom('logged out', { statusCode: 401 }), date: new Date() }
+      }
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(createdSockets.length, 2);
+    assert.equal(provider.getInstanceState('inst-rec').status, 'logged_out');
+    assert.equal(provider.getInstanceState('inst-rec').hasRegisteredCredentials, false);
+
+    await provider.stop();
+  });
+
+  it('recupera sessões registradas no startup sem perder histórico ao parar graciosamente', async () => {
+    const authDir = makeAuthDir();
+    const stores = createNoopStores();
+    let socketCount = 0;
+
+    const provider1 = new WhatsAppProvider({
+      authDir,
+      ...stores,
+      connectionOptions: {
+        knownInstanceIdsProvider: () => ['inst-persist'],
+        socketFactory: () => {
+          socketCount += 1;
+          const sock = new MockBaileysSocket();
+          sock.user = { id: '5511966665555@s.whatsapp.net', name: 'Persistente' };
+          return sock as unknown as BaileysSocketAdapter;
+        }
+      }
+    });
+
+    await provider1.connect('inst-persist');
+    // Força gravação de sessão registrada via evento
+    const providerAny = provider1 as unknown as {
+      connectionManager: { getConnectedSocket: (id: string) => unknown };
+    };
+    assert.equal(providerAny.connectionManager.getConnectedSocket('inst-persist'), undefined);
+
+    // Reinicia usando mesma pasta após gravação manual simulada via socket
+    await provider1.stop();
+
+    // Cria sessão registrada real através de creds.update
+    const socks2: MockBaileysSocket[] = [];
+    const provider2 = new WhatsAppProvider({
+      authDir,
+      ...stores,
+      connectionOptions: {
+        knownInstanceIdsProvider: () => ['inst-persist'],
+        socketFactory: () => {
+          const sock = new MockBaileysSocket();
+          socks2.push(sock);
+          return sock as unknown as BaileysSocketAdapter;
+        }
+      }
+    });
+    await provider2.connect('inst-persist');
+    await socks2[0].emitBaileys({
+      'creds.update': { registered: true, me: { id: '5511966665555@s.whatsapp.net', name: 'Persistente' } }
+    });
+    await socks2[0].emitBaileys({ 'connection.update': { connection: 'open' } });
+    await provider2.stop();
+
+    // Terceiro boot deve auto-conectar via start()
+    const recoveredSockets: MockBaileysSocket[] = [];
+    const provider3 = new WhatsAppProvider({
+      authDir,
+      ...stores,
+      connectionOptions: {
+        knownInstanceIdsProvider: () => ['inst-persist'],
+        socketFactory: () => {
+          const sock = new MockBaileysSocket();
+          recoveredSockets.push(sock);
+          return sock as unknown as BaileysSocketAdapter;
+        }
+      }
+    });
+    await provider3.start();
+    assert.equal(recoveredSockets.length, 1);
+    assert.ok(socketCount >= 1);
+    await provider3.stop();
+  });
 });

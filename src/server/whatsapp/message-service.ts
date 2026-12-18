@@ -1,32 +1,55 @@
-import type { ChatMessage } from '../../types';
+import crypto from 'crypto';
 import type { ConnectionManager } from './connection-manager';
 import type { DeliveryTracker } from './delivery-tracker';
 import type { MediaService } from './media-service';
 import type { WhatsAppObservability } from './observability';
 import type { RecipientResolver } from './recipient-resolver';
-import type { SessionManager } from './session-manager';
 import type {
   OutboundMessageRecordStore,
-  WhatsAppOutboundMessageInput
+  ProviderMessagePersistence,
+  WhatsAppOutboundMessageInput,
+  WhatsAppSendResult
 } from './types';
 
 export class InstanceNotConnectedError extends Error {
-  public readonly code = 'WHATSAPP_INSTANCE_NOT_CONNECTED';
-  constructor(instanceId: string, status: string) {
-    super(`Instância WhatsApp (${instanceId}) não conectada (estado atual: ${status}).`);
+  constructor(instanceId: string, currentStatus: string) {
+    super(
+      `Instância "${instanceId}" não está conectada ao WhatsApp (estado atual: ${currentStatus}).`
+    );
     this.name = 'InstanceNotConnectedError';
   }
 }
 
-function isAmbiguousTransportError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+function isLikelyUncertainTransportError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { code?: unknown; name?: unknown; message?: unknown; output?: { statusCode?: unknown } };
+  const statusCode = record.output?.statusCode;
+  if (statusCode === 408 || statusCode === 428 || statusCode === 503 || statusCode === 504) {
+    return true;
+  }
+
+  const code = typeof record.code === 'string' ? record.code.toUpperCase() : '';
+  if (
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'ECONNABORTED' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT'
+  ) {
+    return true;
+  }
+
+  const name = typeof record.name === 'string' ? record.name : '';
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return true;
+  }
+
+  const msg = typeof record.message === 'string' ? record.message.toLowerCase() : '';
   return (
     msg.includes('timed out') ||
     msg.includes('timeout') ||
     msg.includes('connection closed') ||
     msg.includes('socket closed') ||
-    msg.includes('stream errored') ||
-    msg.includes('broken pipe') ||
     msg.includes('econnreset')
   );
 }
@@ -34,145 +57,129 @@ function isAmbiguousTransportError(err: unknown): boolean {
 export class MessageService {
   constructor(
     private readonly connectionManager: ConnectionManager,
-    private readonly sessionManager: SessionManager,
-    private readonly recipientResolver: RecipientResolver,
+    private readonly resolver: RecipientResolver,
     private readonly mediaService: MediaService,
     private readonly deliveryTracker: DeliveryTracker,
     private readonly outboundStore: OutboundMessageRecordStore,
+    private readonly providerMessageStore: ProviderMessagePersistence,
     private readonly observability: WhatsAppObservability
   ) {}
 
-  async sendMessage(input: WhatsAppOutboundMessageInput): Promise<ChatMessage> {
-    const state = this.connectionManager.getState(input.instanceId);
-    const owner = this.sessionManager.getOwner(input.instanceId);
+  async sendMessage(input: WhatsAppOutboundMessageInput): Promise<WhatsAppSendResult> {
+    const state = this.connectionManager.getInstanceState(input.instanceId);
+    const socket = this.connectionManager.getConnectedSocket(input.instanceId);
 
-    if (state.status !== 'connected' || !owner) {
+    if (!socket || state.status !== 'connected') {
       throw new InstanceNotConnectedError(input.instanceId, state.status);
     }
 
-    const resolvedTarget = this.recipientResolver.resolveOutboundTarget(input.to);
-    const contentPayload = await this.mediaService.buildOutboundContent({
+    const resolved = this.resolver.resolveOutboundTarget(input.instanceId, input.to);
+    const messageId = `msg_${crypto.randomUUID()}`;
+
+    const pendingRecord = this.outboundStore.createPendingMessage({
+      id: messageId,
+      instanceId: input.instanceId,
+      to: input.to,
+      providerJid: resolved.targetJid,
       type: input.type,
-      text: input.text,
+      content:
+        input.text?.trim() ||
+        input.productData?.title ||
+        input.interactiveData?.header ||
+        `[${input.type}]`,
       mediaUrl: input.mediaUrl,
       fileName: input.fileName,
+      campaignId: input.campaignId,
       interactiveData: input.interactiveData,
       productData: input.productData
     });
 
-    const localMessageId =
-      input.localMessageId ||
-      `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    this.outboundStore.updateMessageById(pendingRecord.id, { status: 'sending' });
 
-    const displayContent =
-      input.text ||
-      input.interactiveData?.header ||
-      (input.productData ? `Produto: ${input.productData.title}` : `[${input.type}]`);
+    let builtPayload;
+    try {
+      builtPayload = await this.mediaService.buildOutboundContent(input);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const failed = this.deliveryTracker.markFailed({
+        instanceId: input.instanceId,
+        messageId: pendingRecord.id,
+        providerJid: resolved.targetJid,
+        reason
+      });
+      throw Object.assign(new Error(reason), { messageRecord: failed });
+    }
 
-    await this.outboundStore.createPendingMessage({
-      id: localMessageId,
-      instanceId: input.instanceId,
-      to: input.to,
-      providerJid: resolvedTarget.jid,
-      type: input.type,
-      content: displayContent,
-      mediaUrl: input.mediaUrl,
-      fileName: input.fileName,
-      interactiveData: input.interactiveData,
-      productData: input.productData,
-      campaignId: input.campaignId
+    this.outboundStore.updateMessageById(pendingRecord.id, {
+      content: builtPayload.summaryText
     });
 
-    await this.deliveryTracker.markSending(localMessageId);
-
-    // Re-check socket ownership right before wire dispatch
-    if (!this.sessionManager.isCurrentOwner(input.instanceId, owner.attemptId)) {
-      const failed = await this.deliveryTracker.markPreSendFailed({
-        localMessageId,
-        instanceId: input.instanceId,
-        providerJid: resolvedTarget.jid,
-        error: 'Conexão encerrada antes do envio.',
-        campaignId: input.campaignId
-      });
-      throw new Error(failed?.deliveryError || 'Conexão encerrada antes do envio.');
-    }
-
-    let dispatched = false;
+    let sentResult;
     try {
-      dispatched = true;
-      const waResult = await owner.socket.sendMessage(resolvedTarget.jid, contentPayload);
-      const providerMessageId = waResult?.key?.id;
-      const providerJid = waResult?.key?.remoteJid || resolvedTarget.jid;
-
-      if (!providerMessageId) {
-        const errorMsg = 'Socket Baileys retornou resposta sem chave de mensagem (key.id).';
-        await this.deliveryTracker.markDeliveryUnknown({
-          localMessageId,
-          instanceId: input.instanceId,
-          providerJid,
-          error: errorMsg,
-          campaignId: input.campaignId
-        });
-        throw new Error(errorMsg);
-      }
-
-      const confirmed = await this.deliveryTracker.confirmSent({
-        localMessageId,
-        instanceId: input.instanceId,
-        providerMessageId,
-        providerJid,
-        rawMessage: waResult.message || undefined,
-        campaignId: input.campaignId
-      });
-
-      this.observability.log(
-        'info',
-        'messaging',
-        `Mensagem aceita pelo servidor WhatsApp (${providerMessageId})`,
-        input.instanceId,
-        { localMessageId, providerJid, type: input.type }
-      );
-
-      if (!confirmed) {
-        throw new Error('Falha ao atualizar registro local após envio.');
-      }
-      return confirmed;
+      // Zero blind retries on sendMessage to avoid duplicate WhatsApp messages on uncertain transport failure.
+      sentResult = await socket.sendMessage(resolved.targetJid, builtPayload.baileysContent);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-
-      if (dispatched && isAmbiguousTransportError(err)) {
-        await this.deliveryTracker.markDeliveryUnknown({
-          localMessageId,
+      const reason = err instanceof Error ? err.message : String(err);
+      if (isLikelyUncertainTransportError(err)) {
+        const unknown = this.deliveryTracker.markDeliveryUnknown({
           instanceId: input.instanceId,
-          providerJid: resolvedTarget.jid,
-          error: `Estado incerto após tentativa de envio (sem retry automático): ${message}`,
-          campaignId: input.campaignId
+          messageId: pendingRecord.id,
+          providerJid: resolved.targetJid,
+          reason
         });
-        this.observability.log(
-          'warn',
-          'messaging',
-          `Envio com confirmação incerta (delivery_unknown): ${message}`,
+        this.observability.warn(
+          'Falha de transporte durante envio; marcado como delivery_unknown sem reenvio automático',
           input.instanceId,
-          { localMessageId, providerJid: resolvedTarget.jid }
+          { messageId: pendingRecord.id, reason }
         );
-      } else if (!(err instanceof Error && err.message.includes('sem chave de mensagem'))) {
-        await this.deliveryTracker.markPreSendFailed({
-          localMessageId,
-          instanceId: input.instanceId,
-          providerJid: resolvedTarget.jid,
-          error: message,
-          campaignId: input.campaignId
-        });
-        this.observability.log(
-          'error',
-          'messaging',
-          `Falha ao enviar mensagem: ${message}`,
-          input.instanceId,
-          { localMessageId, providerJid: resolvedTarget.jid }
-        );
+        throw Object.assign(new Error(reason), { messageRecord: unknown });
       }
 
-      throw err;
+      const failed = this.deliveryTracker.markFailed({
+        instanceId: input.instanceId,
+        messageId: pendingRecord.id,
+        providerJid: resolved.targetJid,
+        reason
+      });
+      throw Object.assign(new Error(reason), { messageRecord: failed });
     }
+
+    const providerMessageId = sentResult?.key?.id ?? `wa_${crypto.randomUUID()}`;
+    const finalJid = sentResult?.key?.remoteJid || resolved.targetJid;
+
+    if (sentResult?.message) {
+      try {
+        this.providerMessageStore.saveProviderMessage({
+          instanceId: input.instanceId,
+          providerMessageId,
+          remoteJid: finalJid,
+          fromMe: true,
+          rawMessage: sentResult.message
+        });
+      } catch (err) {
+        this.observability.warn('Falha ao persistir rawMessage outbound para retry', input.instanceId, {
+          reason: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+
+    const updated =
+      this.deliveryTracker.confirmSent({
+        instanceId: input.instanceId,
+        messageId: pendingRecord.id,
+        providerMessageId,
+        providerJid: finalJid
+      }) || {
+        ...pendingRecord,
+        providerMessageId,
+        providerJid: finalJid,
+        status: 'sent' as const
+      };
+
+    return {
+      message: updated,
+      providerMessageId,
+      providerJid: finalJid
+    };
   }
 }
