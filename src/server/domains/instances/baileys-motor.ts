@@ -18,7 +18,7 @@ import { ContactService } from '../contacts/contact-service.ts';
 import { MessageService } from '../messages/message-service.ts';
 import { createBaileysLoggerAdapter, OperationsLogger } from '../operations/logger.ts';
 import { InstanceAuthStore, type OpenedInstanceAuth } from './auth-store.ts';
-import { extractPhoneFromJid } from './jid-resolver.ts';
+import { extractPhoneFromJid, normalizeTargetInput } from './jid-resolver.ts';
 
 export interface ManagedBaileysSocket {
   ev: {
@@ -282,15 +282,32 @@ export class BaileysMotor {
       throw new Error('Instância não está conectada ao WhatsApp.');
     }
 
-    let sendTarget = input.remoteJid;
-    if (session.socket.signalRepository?.lidMapping?.getPNForLID && sendTarget.endsWith('@lid')) {
+    // Normalize every destination at the provider boundary. The DB may contain
+    // a phone number, a PN JID, a device-qualified JID, a LID, or a group JID.
+    const parsedTarget = normalizeTargetInput(input.remoteJid);
+    if (
+      parsedTarget.normalizedJid === 'status@broadcast' ||
+      parsedTarget.normalizedJid.endsWith('@broadcast')
+    ) {
+      throw new Error('Este endereço não aceita envio de mensagens.');
+    }
+
+    let sendTarget = parsedTarget.normalizedJid;
+    if (parsedTarget.isLid && session.socket.signalRepository?.lidMapping?.getPNForLID) {
       try {
         const mappedPn = await session.socket.signalRepository.lidMapping.getPNForLID(sendTarget);
         if (mappedPn) {
-          sendTarget = jidNormalizedUser(mappedPn);
+          sendTarget = normalizeTargetInput(mappedPn).normalizedJid;
         }
-      } catch {
-        // Fallback to original JID
+      } catch (err) {
+        this.logger.warn('motor', 'Não foi possível resolver o LID para PN; mantendo JID original', {
+          instanceId: input.instanceId,
+          context: {
+            attemptId: session.attemptId,
+            recipient: sendTarget,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        });
       }
     }
 
@@ -326,10 +343,46 @@ export class BaileysMotor {
       content = { text: input.body };
     }
 
-    const result = await session.socket.sendMessage(sendTarget, content);
-    return {
-      providerMessageId: result?.key?.id ?? null,
-    };
+    let result: WAMessage | undefined;
+    try {
+      result = await session.socket.sendMessage(sendTarget, content);
+    } catch (err) {
+      this.logger.error('motor', 'Baileys rejeitou o envio da mensagem', {
+        instanceId: input.instanceId,
+        context: {
+          attemptId: session.attemptId,
+          recipient: sendTarget,
+          messageType: input.messageType,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      });
+      throw err;
+    }
+
+    const providerMessageId = result?.key?.id?.trim();
+    if (!providerMessageId) {
+      this.logger.error('motor', 'Baileys não retornou ID do envio; mensagem não será marcada como enviada', {
+        instanceId: input.instanceId,
+        context: {
+          attemptId: session.attemptId,
+          recipient: sendTarget,
+          messageType: input.messageType,
+        },
+      });
+      throw new Error('Baileys não confirmou o envio: resposta sem ID de mensagem do WhatsApp.');
+    }
+
+    this.logger.info('motor', 'Baileys aceitou o envio e retornou ID do provedor', {
+      instanceId: input.instanceId,
+      context: {
+        attemptId: session.attemptId,
+        recipient: result?.key?.remoteJid ?? sendTarget,
+        providerMessageId,
+        messageType: input.messageType,
+      },
+    });
+
+    return { providerMessageId };
   }
 
   async recoverSessionsOnStartup(): Promise<void> {
