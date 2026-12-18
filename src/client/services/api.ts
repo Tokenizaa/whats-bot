@@ -50,7 +50,19 @@ class ApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    const res = await fetch(apiUrl(path), { ...init, headers });
+    let res: Response;
+    try {
+      res = await fetch(apiUrl(path), {
+        ...init,
+        headers,
+        signal: init.signal ?? AbortSignal.timeout(20_000),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'TimeoutError') {
+        throw new Error('O servidor demorou mais de 20 segundos para responder. Verifique a conexão e tente novamente.');
+      }
+      throw err;
+    }
     if (res.status === 401 && !path.startsWith('/api/auth/login') && !path.startsWith('/api/auth/setup-admin')) {
       this.onUnauthorized?.();
     }
