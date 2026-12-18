@@ -18,9 +18,33 @@ export function createExpressApp(ctx: AppContext) {
   const app = express();
   app.set('trust proxy', 1);
 
-  app.use((_req, res, next) => {
+  const allowedOrigins = new Set(
+    (process.env.CORS_ALLOWED_ORIGINS ?? '')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Vary', 'Origin');
+
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization,Content-Type,X-Instance-Id,X-File-Name'
+      );
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    if (req.method === 'OPTIONS' && origin && allowedOrigins.has(origin)) {
+      res.status(204).end();
+      return;
+    }
     next();
   });
 
