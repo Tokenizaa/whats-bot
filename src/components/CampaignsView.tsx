@@ -67,7 +67,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
     } catch (err) {
       console.error('Error starting campaign:', err);
     } finally {
-      setTimeout(() => setIsStartingId(null), 1000);
+      setIsStartingId(null);
     }
   };
 
@@ -185,6 +185,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   <span className="text-emerald-400 font-bold text-sm">{camp.readCount} ({readRate}%)</span>
                 </div>
               </div>
+              {camp.failedCount > 0 && (
+                <div className="text-[11px] text-rose-400">
+                  {camp.failedCount} envio(s) com falha registrados para esta campanha.
+                </div>
+              )}
 
               {/* Segment criteria */}
               <div className="flex flex-wrap items-center justify-between text-[11px] text-gray-400 pt-1">

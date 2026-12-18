@@ -3,7 +3,14 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { db } from './src/server/db';
-import { whatsappEngine, eventBus } from './src/server/whatsapp-engine';
+import {
+  CrmOrchestrator,
+  createDbOutboundStore,
+  createDbProviderMessagePersistence
+} from './src/server/crm-orchestrator';
+import { EventBus } from './src/server/whatsapp/observability';
+import { WhatsAppProvider } from './src/server/whatsapp/whatsapp-provider';
+import { createWhatsAppApiRouter } from './src/server/whatsapp/api-adapter';
 import { aiService } from './src/server/ai-service';
 import {
   requireAuth,
@@ -21,6 +28,16 @@ import { validatePublicHttpUrl } from './src/server/webhook-security';
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
+
+const eventBus = new EventBus();
+const whatsappProvider = new WhatsAppProvider({
+  outboundStore: createDbOutboundStore(),
+  providerMessageStore: createDbProviderMessagePersistence(),
+  connectionOptions: {
+    knownInstanceIdsProvider: () => db.getInstances().map((inst) => inst.id)
+  }
+});
+const crmOrchestrator = new CrmOrchestrator(whatsappProvider, eventBus);
 
 // ==========================================
 // SEGURANÇA: JWT_SECRET obrigatório em produção
@@ -379,168 +396,12 @@ app.use('/api', requireAuth(), (req, res, next) => {
 // REST API ENDPOINTS (protegidos)
 // ==========================================
 
-// --- Instances (Baileys apenas) ---
-app.get('/api/instances', (req, res) => {
-  const instances = db.getInstances().map(instance => ({
-    ...instance,
-    status: whatsappEngine.getStatus(instance.id)
-  }));
-  res.json(instances);
-});
-
-app.post('/api/instances', requirePermission('instances', 'write'), (req, res) => {
-  try {
-    const { name, phone } = req.body;
-    if (!name || !String(name).trim()) {
-      return res.status(400).json({ error: 'Nome da instância é obrigatório' });
-    }
-    const inst = db.createInstance({ name, provider: 'baileys', phone });
-    res.status(201).json(inst);
-  } catch (err: any) {
-    const message = err.message || 'Falha ao criar instância';
-    if (message.includes('Já existe uma instância') || message.includes('already exists')) {
-      return res.status(409).json({ error: message });
-    }
-    if (message.includes('pelo menos 2 caracteres')) {
-      return res.status(400).json({ error: message });
-    }
-    db.addLog('error', 'baileys', `Falha ao criar instância: ${message}`);
-    return res.status(500).json({ error: message });
-  }
-});
-
-app.get('/api/instances/:id', (req, res) => {
-  const inst = db.getInstance(req.params.id);
-  if (!inst) return res.status(404).json({ error: 'Instância não encontrada' });
-  res.json({ ...inst, status: whatsappEngine.getStatus(inst.id) });
-});
-
-app.delete('/api/instances/:id', requirePermission('instances', 'write'), async (req, res) => {
-  try {
-    if (!db.getInstance(req.params.id)) return res.status(404).json({ error: 'Instância não encontrada' });
-    // Stop the live socket and erase its auth files before deleting its DB record.
-    await whatsappEngine.disconnect(req.params.id);
-    const success = db.deleteInstance(req.params.id);
-    if (!success) return res.status(404).json({ error: 'Instância não encontrada' });
-    res.json({ message: 'Instância removida com sucesso' });
-  } catch (err: any) {
-    console.error(`[API] Failed to delete WhatsApp instance ${req.params.id}:`, err);
-    res.status(500).json({ error: 'Falha ao encerrar e excluir a instância' });
-  }
-});
-
-// Connection is asynchronous: start the Baileys socket and return immediately.
-// QR/open/error state is delivered through the existing SSE event stream.
-const startInstanceConnection = (instanceId: string, res: any) => {
-  if (!db.getInstance(instanceId)) {
-    return res.status(404).json({ error: 'Instância não encontrada' });
-  }
-  if (whatsappEngine.getStatus(instanceId) === 'connected') {
-    return res.status(200).json({ instanceId, status: 'connected' });
-  }
-  void whatsappEngine.connect(instanceId).catch((err: any) => {
-    console.error(`[API] Baileys connection start failed for ${instanceId}:`, err);
-  });
-  return res.status(202).json({ instanceId, status: 'connecting' });
-};
-
-app.get('/api/instances/:id/qrcode', requirePermission('instances', 'write'), (req, res) => {
-  startInstanceConnection(req.params.id, res);
-});
-
-app.post('/api/instances/:id/connect', requirePermission('instances', 'write'), (req, res) => {
-  startInstanceConnection(req.params.id, res);
-});
-
-app.post('/api/instances/:id/confirm-pairing', requirePermission('instances', 'write'), async (req, res) => {
-  try {
-    const inst = await whatsappEngine.confirmPairing(req.params.id);
-    res.json(inst);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/instances/:id/disconnect', requirePermission('instances', 'write'), async (req, res) => {
-  try {
-    await whatsappEngine.disconnect(req.params.id);
-    res.json({ message: 'Instância desconectada' });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/instances/:id/restart', requirePermission('instances', 'write'), async (req, res) => {
-  try {
-    await whatsappEngine.restart(req.params.id);
-    res.json({ message: 'Instância reiniciada' });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// --- Messages (Baileys) ---
-app.post('/api/messages/send', requirePermission('contacts', 'write'), async (req, res) => {
-  try {
-    const { instanceId, to, text, content, type, mediaUrl, fileName } = req.body;
-    const messageContent = text || content;
-    if (!instanceId || !to || (!messageContent && !mediaUrl)) {
-      return res.status(400).json({ error: 'Campos instanceId, to e text/mediaUrl são obrigatórios' });
-    }
-    const msg = await whatsappEngine.sendMessage(instanceId, to, messageContent || '', type || 'text', mediaUrl, fileName);
-    res.status(201).json(msg);
-  } catch (err: any) {
-    const notConnected = String(err.message || '').includes('não conectada') || String(err.message || '').includes('socket não está aberto');
-    res.status(notConnected ? 409 : 400).json({
-      error: err.message,
-      code: notConnected ? 'WHATSAPP_INSTANCE_NOT_CONNECTED' : 'MESSAGE_SEND_FAILED'
-    });
-  }
-});
-
-app.post('/api/messages/send-product', requirePermission('contacts', 'write'), async (req, res) => {
-  try {
-    const { instanceId, to, productId } = req.body;
-    if (!instanceId || !to || !productId) {
-      return res.status(400).json({ error: 'instanceId, to e productId são obrigatórios' });
-    }
-    const msg = await whatsappEngine.sendProduct(instanceId, to, productId);
-    res.status(201).json(msg);
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.post('/api/messages/send-interactive', requirePermission('contacts', 'write'), async (req, res) => {
-  try {
-    const { instanceId, to, interactiveData } = req.body;
-    if (!instanceId || !to || !interactiveData) {
-      return res.status(400).json({ error: 'instanceId, to e interactiveData são obrigatórios' });
-    }
-    const msg = await whatsappEngine.sendInteractive(instanceId, to, interactiveData);
-    res.status(201).json(msg);
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.post('/api/messages/simulate-incoming', requireAuth(['super_admin', 'admin']), async (req, res) => {
-  try {
-    const { instanceId, from, name, content, type, mediaUrl } = req.body;
-    if (!instanceId || !from || !content) {
-      return res.status(400).json({ error: 'Campos instanceId, from e content são obrigatórios' });
-    }
-    const msg = await whatsappEngine.receiveIncomingMessage(instanceId, from, name || 'Contato Teste', content, type || 'text', mediaUrl);
-    res.status(201).json(msg);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/messages/:conversationId', (req, res) => {
-  const messages = db.getMessages(req.params.conversationId);
-  res.json(messages);
-});
+// --- WhatsApp Instances & Messaging (Baileys clean-room adapter) ---
+app.use('/api', createWhatsAppApiRouter({
+  provider: whatsappProvider,
+  db,
+  orchestrator: crmOrchestrator
+}));
 
 // --- Product Catalog ---
 app.get('/api/catalog', (req, res) => {
@@ -563,14 +424,14 @@ app.post('/api/catalog', requirePermission('catalog', 'write'), (req, res) => {
     category: category || 'Geral',
     retailerId: `ret_${Date.now().toString(36)}`
   });
-  whatsappEngine.broadcast('catalog.updated', prod);
+  eventBus.broadcast('catalog.updated', prod);
   res.status(201).json(prod);
 });
 
 app.put('/api/catalog/:id', requirePermission('catalog', 'write'), (req, res) => {
   const updated = db.updateProduct(req.params.id, req.body);
   if (!updated) return res.status(404).json({ error: 'Produto não encontrado' });
-  whatsappEngine.broadcast('catalog.updated', updated);
+  eventBus.broadcast('catalog.updated', updated);
   res.json(updated);
 });
 
@@ -615,12 +476,12 @@ app.post('/api/campaigns/:id/start', requirePermission('campaigns', 'write'), as
   if (camp.status === 'running' || camp.status === 'completed') {
     return res.status(409).json({ error: 'Esta campanha já foi iniciada ou concluída' });
   }
-  if (whatsappEngine.getStatus(camp.instanceId) !== 'connected') {
+  if (!whatsappProvider.isConnected(camp.instanceId)) {
     return res.status(409).json({ error: 'A instância WhatsApp da campanha não está conectada' });
   }
 
   db.updateCampaign(camp.id, { status: 'running' });
-  whatsappEngine.broadcast('campaign.updated', { id: camp.id, status: 'running' });
+  eventBus.broadcast('campaign.updated', { id: camp.id, status: 'running' });
 
   const tags: string[] = camp.targetTags || [];
   const contacts = db.getContacts().filter(c =>
@@ -631,7 +492,13 @@ app.post('/api/campaigns/:id/start', requirePermission('campaigns', 'write'), as
 
   for (const contact of contacts) {
     try {
-      await whatsappEngine.sendMessage(camp.instanceId, contact.whatsappJid || contact.phone, camp.message, 'text');
+      await whatsappProvider.sendMessage({
+        instanceId: camp.instanceId,
+        to: contact.whatsappJid || contact.phone,
+        text: camp.message,
+        type: 'text',
+        campaignId: camp.id
+      });
       sent++;
     } catch (err) {
       failed++;
@@ -639,15 +506,14 @@ app.post('/api/campaigns/:id/start', requirePermission('campaigns', 'write'), as
     }
   }
 
+  db.recalculateCampaignStats(camp.id);
   const updated = db.updateCampaign(camp.id, {
     status: 'completed',
     sentCount: sent,
-    deliveredCount: 0,
-    readCount: 0,
     failedCount: failed,
     audienceCount: contacts.length
   });
-  whatsappEngine.broadcast('campaign.updated', updated);
+  eventBus.broadcast('campaign.updated', updated);
   db.addLog('info', 'campaign', `Campanha "${camp.name}" concluída: ${sent} aceitas pelo socket, ${failed} falhas.`);
 
   res.json({ message: 'Disparo de campanha concluído', campaign: updated });
@@ -671,7 +537,7 @@ app.post('/api/conversations/:id/assign', requirePermission('contacts', 'write')
     assignedAgentName: agentName
   });
   if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
-  whatsappEngine.broadcast('conversation.updated', updated);
+  eventBus.broadcast('conversation.updated', updated);
   res.json(updated);
 });
 
@@ -679,14 +545,14 @@ app.post('/api/conversations/:id/status', requirePermission('contacts', 'write')
   const { status } = req.body;
   const updated = db.updateConversation(req.params.id, { status });
   if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
-  whatsappEngine.broadcast('conversation.updated', updated);
+  eventBus.broadcast('conversation.updated', updated);
   res.json(updated);
 });
 
 app.post('/api/conversations/:id/read', requirePermission('contacts', 'write'), (req, res) => {
   const updated = db.updateConversation(req.params.id, { unreadCount: 0 });
   if (!updated) return res.status(404).json({ error: 'Conversa não encontrada' });
-  whatsappEngine.broadcast('conversation.updated', updated);
+  eventBus.broadcast('conversation.updated', updated);
   res.json(updated);
 });
 
@@ -694,7 +560,7 @@ app.post('/api/conversations/:id/favorite', requirePermission('contacts', 'write
   const conv = db.getConversation(req.params.id);
   if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
   const updated = db.updateConversation(req.params.id, { isFavorite: !conv.isFavorite });
-  whatsappEngine.broadcast('conversation.updated', updated);
+  eventBus.broadcast('conversation.updated', updated);
   res.json(updated);
 });
 
@@ -702,7 +568,7 @@ app.post('/api/conversations/:id/archive', requirePermission('contacts', 'write'
   const conv = db.getConversation(req.params.id);
   if (!conv) return res.status(404).json({ error: 'Conversa não encontrada' });
   const updated = db.updateConversation(req.params.id, { isArchived: !conv.isArchived });
-  whatsappEngine.broadcast('conversation.updated', updated);
+  eventBus.broadcast('conversation.updated', updated);
   res.json(updated);
 });
 
@@ -717,14 +583,14 @@ app.post('/api/contacts', requirePermission('contacts', 'write'), (req, res) => 
     return res.status(400).json({ error: 'Nome e telefone são obrigatórios' });
   }
   const contact = db.createContact({ name, phone, email, company, tags, notes, source, optInStatus });
-  whatsappEngine.broadcast('contact.created', contact);
+  eventBus.broadcast('contact.created', contact);
   res.status(201).json(contact);
 });
 
 app.put('/api/contacts/:id', requirePermission('contacts', 'write'), (req, res) => {
   const updated = db.updateContact(req.params.id, req.body);
   if (!updated) return res.status(404).json({ error: 'Contato não encontrado' });
-  whatsappEngine.broadcast('contact.updated', updated);
+  eventBus.broadcast('contact.updated', updated);
   res.json(updated);
 });
 
@@ -772,15 +638,15 @@ app.post('/api/leads', requirePermission('leads', 'write'), (req, res) => {
     productId,
     productName
   });
-  whatsappEngine.broadcast('lead.created', lead);
-  whatsappEngine.dispatchWebhooks('lead.created', lead);
+  eventBus.broadcast('lead.created', lead);
+  crmOrchestrator.dispatchWebhooks('lead.created', lead);
   res.status(201).json(lead);
 });
 
 app.put('/api/leads/:id', requirePermission('leads', 'write'), (req, res) => {
   const updated = db.updateLead(req.params.id, req.body);
   if (!updated) return res.status(404).json({ error: 'Lead não encontrado' });
-  whatsappEngine.broadcast('lead.updated', updated);
+  eventBus.broadcast('lead.updated', updated);
   res.json(updated);
 });
 
@@ -789,8 +655,8 @@ app.post('/api/leads/:id/move', requirePermission('leads', 'write'), (req, res) 
   if (!stageId) return res.status(400).json({ error: 'stageId é obrigatório' });
   const lead = db.moveLeadStage(req.params.id, stageId);
   if (!lead) return res.status(404).json({ error: 'Lead não encontrado' });
-  whatsappEngine.broadcast('lead.moved', lead);
-  whatsappEngine.dispatchWebhooks('lead.moved', lead);
+  eventBus.broadcast('lead.moved', lead);
+  crmOrchestrator.dispatchWebhooks('lead.moved', lead);
   res.json(lead);
 });
 
@@ -892,7 +758,7 @@ app.post('/api/webhooks/:id/test', requirePermission('webhooks', 'write'), async
 
   if (!wh.isActive) return res.status(409).json({ error: 'Ative o webhook antes de testar' });
 
-  const results = await whatsappEngine.dispatchWebhooks('ping.test', {
+  const results = await crmOrchestrator.dispatchWebhooks('ping.test', {
     test: true,
     webhookId: wh.id,
     timestamp: new Date().toISOString(),
@@ -969,10 +835,7 @@ app.get('/api/health', (req, res) => {
       journalMode: sqlite.journalMode,
       dbPath: sqlite.dbPath
     },
-    engine: {
-      providers: ['baileys'],
-      activeSessions: whatsappEngine.getActiveSessionCount()
-    }
+    engine: whatsappProvider.getDiagnostics()
   });
 });
 
@@ -1008,8 +871,24 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[WA Connect] Server running on http://0.0.0.0:${PORT} in ${isProduction ? 'production' : 'development'} mode`);
+    void whatsappProvider.start().catch((err) => {
+      console.error('[WA Connect] Failed to recover persisted WhatsApp sessions:', err);
+    });
+  });
+
+  const handleShutdown = async (signal: string) => {
+    console.log(`[WA Connect] Received ${signal}; closing sockets and SQLite auth stores without logging out...`);
+    await whatsappProvider.stop().catch(() => undefined);
+    server.close(() => process.exit(0));
+  };
+
+  process.once('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
+  });
+  process.once('SIGINT', () => {
+    void handleShutdown('SIGINT');
   });
 }
 

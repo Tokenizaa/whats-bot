@@ -55,42 +55,48 @@ export const LogsView: React.FC<LogsViewProps> = ({ logs, onRefresh }) => {
         </button>
       </div>
 
-      {/* Cluster Health Metrics */}
+      {/* Summary derived strictly from real log records */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400">Motor Baileys Core</span>
+            <span className="text-xs text-gray-400">Eventos Registrados</span>
             <Server className="w-4 h-4 text-emerald-400" />
           </div>
-          <p className="text-lg font-bold text-white">Online & Saudável</p>
-          <span className="text-[11px] text-emerald-400">Latência de Socket: 18ms</span>
+          <p className="text-lg font-bold text-white">{logs.length}</p>
+          <span className="text-[11px] text-gray-400">Histórico persistido no SQLite</span>
         </div>
 
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400">Fila de Tarefas (BullMQ)</span>
+            <span className="text-xs text-gray-400">Eventos Baileys</span>
             <Layers className="w-4 h-4 text-indigo-400" />
           </div>
-          <p className="text-lg font-bold text-white">0 Tarefas em Espera</p>
-          <span className="text-[11px] text-gray-400">Taxa de consumo: 45 msg/s</span>
+          <p className="text-lg font-bold text-white">
+            {logs.filter(l => l.module === 'baileys').length}
+          </p>
+          <span className="text-[11px] text-gray-400">Conexão, pareamento e entrega</span>
         </div>
 
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400">Armazenamento de Sessões</span>
-            <HardDrive className="w-4 h-4 text-teal-400" />
+            <span className="text-xs text-gray-400">Alertas (Warn)</span>
+            <AlertTriangle className="w-4 h-4 text-amber-400" />
           </div>
-          <p className="text-lg font-bold text-white">Persistente (Disco)</p>
-          <span className="text-[11px] text-teal-400">Criptografia AES-GCM ativa</span>
+          <p className="text-lg font-bold text-amber-400">
+            {logs.filter(l => l.level === 'warn').length}
+          </p>
+          <span className="text-[11px] text-gray-400">Reconexões e avisos</span>
         </div>
 
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400">Uptime do Servidor</span>
-            <Clock className="w-4 h-4 text-purple-400" />
+            <span className="text-xs text-gray-400">Erros Registrados</span>
+            <ShieldAlert className="w-4 h-4 text-rose-400" />
           </div>
-          <p className="text-lg font-bold text-white">99.98%</p>
-          <span className="text-[11px] text-purple-400">Sem quedas registradas</span>
+          <p className="text-lg font-bold text-rose-400">
+            {logs.filter(l => l.level === 'error').length}
+          </p>
+          <span className="text-[11px] text-gray-400">Falhas auditáveis</span>
         </div>
       </div>
 

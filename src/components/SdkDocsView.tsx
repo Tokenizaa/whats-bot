@@ -101,8 +101,19 @@ export class WhatsAppClient {
         method: 'POST',
         body: JSON.stringify({ name }),
       }),
+    status: (id: string) =>
+      this.request(\`/api/instances/\${id}/status\`),
     connect: (id: string) =>
       this.request(\`/api/instances/\${id}/connect\`, { method: 'POST' }),
+    requestPairingCode: (id: string, phoneNumber: string) =>
+      this.request(\`/api/instances/\${id}/pairing-code\`, {
+        method: 'POST',
+        body: JSON.stringify({ phoneNumber }),
+      }),
+    disconnect: (id: string) =>
+      this.request(\`/api/instances/\${id}/disconnect\`, { method: 'POST' }),
+    restart: (id: string) =>
+      this.request(\`/api/instances/\${id}/restart\`, { method: 'POST' }),
     list: () => this.request('/api/instances'),
   };
 }
@@ -265,11 +276,27 @@ export async function POST(req: Request) {
                 </div>
                 <div className="p-2 rounded bg-[#0F172A] border border-[#1E293B] flex items-center justify-between">
                   <span className="text-emerald-400 font-bold">GET</span>
+                  <span className="text-gray-300">/api/instances/:id/status</span>
+                </div>
+                <div className="p-2 rounded bg-[#0F172A] border border-[#1E293B] flex items-center justify-between">
+                  <span className="text-emerald-400 font-bold">GET</span>
                   <span className="text-gray-300">/api/instances/:id/qrcode</span>
                 </div>
                 <div className="p-2 rounded bg-[#0F172A] border border-[#1E293B] flex items-center justify-between">
                   <span className="text-amber-400 font-bold">POST</span>
                   <span className="text-gray-300">/api/instances/:id/connect</span>
+                </div>
+                <div className="p-2 rounded bg-[#0F172A] border border-[#1E293B] flex items-center justify-between">
+                  <span className="text-amber-400 font-bold">POST</span>
+                  <span className="text-gray-300">/api/instances/:id/pairing-code</span>
+                </div>
+                <div className="p-2 rounded bg-[#0F172A] border border-[#1E293B] flex items-center justify-between">
+                  <span className="text-amber-400 font-bold">POST</span>
+                  <span className="text-gray-300">/api/instances/:id/restart</span>
+                </div>
+                <div className="p-2 rounded bg-[#0F172A] border border-[#1E293B] flex items-center justify-between">
+                  <span className="text-rose-400 font-bold">POST</span>
+                  <span className="text-gray-300">/api/instances/:id/disconnect</span>
                 </div>
               </div>
             </div>

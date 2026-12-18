@@ -145,9 +145,13 @@ export const api = {
     });
   },
 
-  // --- Instances (Baileys apenas) ---
+  // --- Instances (Baileys) ---
   async getInstances(): Promise<WhatsAppInstance[]> {
     return apiFetch('/api/instances');
+  },
+
+  async getInstanceStatus(id: string): Promise<WhatsAppInstance> {
+    return apiFetch(`/api/instances/${id}/status`);
   },
 
   async createInstance(params: {
@@ -160,13 +164,17 @@ export const api = {
     });
   },
 
-  async connectInstance(id: string): Promise<{ instanceId: string; status: 'connecting' | 'connected' }> {
+  async connectInstance(id: string): Promise<{ instanceId: string; status: string; attemptId: number }> {
     return apiFetch(`/api/instances/${id}/connect`, { method: 'POST' });
   },
 
-  async confirmPairing(id: string): Promise<WhatsAppInstance> {
-    return apiFetch(`/api/instances/${id}/confirm-pairing`, {
-      method: 'POST'
+  async requestPairingCode(
+    id: string,
+    phoneNumber: string
+  ): Promise<{ instanceId: string; pairingCode: string; status: string; attemptId: number }> {
+    return apiFetch(`/api/instances/${id}/pairing-code`, {
+      method: 'POST',
+      body: JSON.stringify({ phoneNumber })
     });
   },
 

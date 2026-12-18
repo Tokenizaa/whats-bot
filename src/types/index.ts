@@ -1,22 +1,29 @@
 export type WhatsAppProviderType = 'baileys';
 
 export type InstanceStatus =
-  | 'disconnected'      // Não conectado
-  | 'connecting'        // Conectando (iniciando socket Baileys)
-  | 'autenticando'      // Autenticando (QR exibido, aguardando scan do WhatsApp)
-  | 'qrcode'            // Aguardando leitura do QR Code
-  | 'connected'         // Conectado (confirmação efetiva do Baileys)
-  | 'reconnecting'      // Reconectando após queda de conexão
-  | 'error';            // Falha na conexão
+  | 'disconnected'      // Desconectado sem sessão ativa
+  | 'initializing'      // Inicializando armazenamento e preparando tentativa
+  | 'connecting'        // Conectando socket Baileys ao servidor WhatsApp
+  | 'qrcode'            // QR Code gerado e aguardando leitura
+  | 'pairing'           // Código de pareamento por telefone emitido
+  | 'authenticating'    // Pareamento em andamento (QR/código confirmado no aparelho)
+  | 'connected'         // Sessão aberta e autenticada pela Baileys
+  | 'reconnecting'      // Reconexão automática agendada ou em curso
+  | 'disconnecting'     // Encerramento explícito em andamento
+  | 'logged_out'        // Desconectado/despareado (credenciais removidas)
+  | 'error';            // Falha definitiva ou irrecuperável
 
 export interface WhatsAppInstance {
   id: string;
   name: string;
   provider: WhatsAppProviderType;
   phone?: string;
+  whatsappJid?: string;
   status: InstanceStatus;
   qrCode?: string;
+  qrExpiresAt?: string;
   pairingCode?: string;
+  pairingMethod?: 'qr' | 'pairing_code';
   profileName?: string;
   profilePicUrl?: string;
   batteryLevel?: number;
@@ -27,6 +34,8 @@ export interface WhatsAppInstance {
   messagesReceived: number;
   lastConnectedAt?: string;
   failureReason?: string;
+  errorCode?: string;
+  reconnectAttempt?: number;
 }
 
 export type MessageType =
@@ -39,7 +48,14 @@ export type MessageType =
   | 'interactive'
   | 'product';
 
-export type MessageStatus = 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
+export type MessageStatus =
+  | 'pending'
+  | 'sending'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'delivery_unknown';
 
 export interface InteractiveButton {
   id: string;
@@ -75,9 +91,13 @@ export interface ChatMessage {
   providerMessageId?: string;
   /** Actual remote JID used by the provider (PN, LID, or group JID). */
   providerJid?: string;
+  deliveryError?: string;
+  campaignId?: string;
+  deliveredAt?: string;
+  readAt?: string;
   timestamp: string;
   quotedMessageId?: string;
-  // Meta Cloud API Rich Payloads
+  // Rich Payloads
   interactiveData?: {
     type: 'buttons' | 'list' | 'cta_url';
     header?: string;

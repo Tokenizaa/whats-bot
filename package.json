@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit",
     "db:init": "node scripts/install-sqlite.mjs",
     "db:install": "node scripts/install-sqlite.mjs",
-    "test": "tsx --test src/server/*.test.ts"
+    "test": "tsx --test src/server/*.test.ts src/server/whatsapp/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

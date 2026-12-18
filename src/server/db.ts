@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { BufferJSON, type WAMessageKey, type proto } from '@whiskeysockets/baileys';
 import {
   initializeSqliteEngine,
   buildSqliteDiagnostics,
@@ -622,8 +623,20 @@ class DatabaseService {
           .prepare(`SELECT data_json FROM chatbot_config WHERE id = 'default'`)
           .get() as { data_json: string } | undefined;
 
+        const instances = this.readJsonRows<WhatsAppInstance>('instances').map((inst) => {
+          const isTerminalPersisted = inst.status === 'logged_out' || inst.status === 'error';
+          return {
+            ...inst,
+            status: isTerminalPersisted ? inst.status : ('disconnected' as const),
+            qrCode: undefined,
+            qrExpiresAt: undefined,
+            pairingCode: undefined,
+            reconnectAttempt: 0
+          };
+        });
+
         const loaded: DatabaseSchema = {
-          instances: this.readJsonRows<WhatsAppInstance>('instances'),
+          instances,
           contacts: this.readJsonRows<Contact>('contacts'),
           conversations: this.readJsonRows<Conversation>('conversations'),
           messages: this.readJsonRows<ChatMessage>('messages'),
@@ -1110,14 +1123,196 @@ class DatabaseService {
     return this.data.messages.filter(m => m.conversationId === conversationId);
   }
 
-  updateMessageStatusByProviderId(instanceId: string, providerMessageId: string, status: ChatMessage['status']): ChatMessage | null {
-    const message = this.data.messages.find(m =>
-      m.instanceId === instanceId && m.providerMessageId === providerMessageId
-    );
-    if (!message) return null;
-    message.status = status;
+  getMessageById(id: string): ChatMessage | undefined {
+    return this.data.messages.find(m => m.id === id);
+  }
+
+  updateMessageById(id: string, updates: Partial<ChatMessage>): ChatMessage | null {
+    const idx = this.data.messages.findIndex(m => m.id === id);
+    if (idx === -1) return null;
+    const prev = this.data.messages[idx];
+    const next = { ...prev, ...updates };
+    this.data.messages[idx] = next;
+
+    const wasConfirmedSent = prev.status === 'sent' || prev.status === 'delivered' || prev.status === 'read';
+    const isNowConfirmedSent = next.status === 'sent' || next.status === 'delivered' || next.status === 'read';
+    if (next.fromMe && !wasConfirmedSent && isNowConfirmedSent) {
+      const inst = this.data.instances.find(i => i.id === next.instanceId);
+      if (inst) inst.messagesSent++;
+    }
+
     this.saveData();
-    return message;
+    return next;
+  }
+
+  findMessageByProviderKey(params: {
+    instanceId: string;
+    providerMessageId: string;
+    equivalentJids?: string[];
+  }): ChatMessage | null {
+    const { instanceId, providerMessageId, equivalentJids } = params;
+    const match = this.data.messages.find(m => {
+      if (m.instanceId !== instanceId || m.providerMessageId !== providerMessageId) {
+        return false;
+      }
+      if (!equivalentJids || equivalentJids.length === 0 || !m.providerJid) {
+        return true;
+      }
+      return equivalentJids.includes(m.providerJid);
+    });
+    return match || this.data.messages.find(
+      m => m.instanceId === instanceId && m.providerMessageId === providerMessageId
+    ) || null;
+  }
+
+  updateMessageByProviderKey(params: {
+    instanceId: string;
+    providerMessageId: string;
+    equivalentJids?: string[];
+    updates: Partial<ChatMessage>;
+  }): ChatMessage | null {
+    const existing = this.findMessageByProviderKey(params);
+    if (!existing) return null;
+    return this.updateMessageById(existing.id, params.updates);
+  }
+
+  updateMessageStatusByProviderId(instanceId: string, providerMessageId: string, status: ChatMessage['status']): ChatMessage | null {
+    return this.updateMessageByProviderKey({
+      instanceId,
+      providerMessageId,
+      updates: { status }
+    });
+  }
+
+  findOrCreateContactByIdentity(params: {
+    chatJid: string;
+    senderPhone?: string;
+    displayPhone: string;
+    pushName?: string;
+  }): Contact {
+    const { chatJid, senderPhone, displayPhone, pushName } = params;
+    const existing = this.data.contacts.find(c =>
+      c.whatsappJid === chatJid ||
+      (senderPhone && c.phone === senderPhone) ||
+      c.phone === displayPhone
+    );
+
+    if (existing) {
+      let dirty = false;
+      if (!existing.whatsappJid || existing.whatsappJid !== chatJid) {
+        existing.whatsappJid = chatJid;
+        dirty = true;
+      }
+      if (senderPhone && existing.phone !== senderPhone) {
+        existing.phone = senderPhone;
+        dirty = true;
+      }
+      if (pushName && (existing.name === existing.phone || existing.name.startsWith('Contato '))) {
+        existing.name = pushName;
+        dirty = true;
+      }
+      existing.lastInteractionAt = new Date().toISOString();
+      if (dirty) {
+        this.saveData();
+      }
+      return existing;
+    }
+
+    return this.createContact({
+      name: pushName || `Contato ${displayPhone}`,
+      phone: senderPhone || displayPhone,
+      whatsappJid: chatJid,
+      source: 'WhatsApp Baileys',
+      optInStatus: 'OPT_IN',
+      optInSource: 'WhatsApp Inbound'
+    });
+  }
+
+  findConversationByTarget(instanceId: string, target: string): Conversation | undefined {
+    const normalizedDigits = target.replace(/\D/g, '');
+    return this.data.conversations.find(c =>
+      c.instanceId === instanceId && (
+        c.whatsappJid === target ||
+        c.contactPhone === target ||
+        (normalizedDigits && c.contactPhone === normalizedDigits)
+      )
+    );
+  }
+
+  saveProviderMessage(params: {
+    instanceId: string;
+    providerMessageId: string;
+    remoteJid: string;
+    fromMe: boolean;
+    rawMessage: proto.IMessage;
+  }): void {
+    const rawJson = JSON.stringify(params.rawMessage, BufferJSON.replacer);
+    this.sqliteDb.prepare(`
+      INSERT INTO wa_provider_messages (instance_id, provider_message_id, remote_jid, from_me, raw_message_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(instance_id, provider_message_id, remote_jid) DO UPDATE SET
+        from_me = excluded.from_me,
+        raw_message_json = excluded.raw_message_json,
+        updated_at = excluded.updated_at
+    `).run(
+      params.instanceId,
+      params.providerMessageId,
+      params.remoteJid,
+      params.fromMe ? 1 : 0,
+      rawJson,
+      new Date().toISOString()
+    );
+  }
+
+  getProviderMessage(instanceId: string, key: WAMessageKey): proto.IMessage | undefined {
+    if (!key.id) return undefined;
+    const fromMeInt = key.fromMe ? 1 : 0;
+    let row: { raw_message_json: string } | undefined;
+
+    if (key.remoteJid) {
+      row = this.sqliteDb.prepare(`
+        SELECT raw_message_json FROM wa_provider_messages
+        WHERE instance_id = ? AND provider_message_id = ? AND remote_jid = ? AND from_me = ?
+      `).get(instanceId, key.id, key.remoteJid, fromMeInt) as { raw_message_json: string } | undefined;
+    }
+
+    if (!row) {
+      row = this.sqliteDb.prepare(`
+        SELECT raw_message_json FROM wa_provider_messages
+        WHERE instance_id = ? AND provider_message_id = ? AND from_me = ?
+        LIMIT 1
+      `).get(instanceId, key.id, fromMeInt) as { raw_message_json: string } | undefined;
+    }
+
+    if (!row?.raw_message_json) return undefined;
+    try {
+      return JSON.parse(row.raw_message_json, BufferJSON.reviver) as proto.IMessage;
+    } catch {
+      return undefined;
+    }
+  }
+
+  deleteProviderMessagesByInstance(instanceId: string): void {
+    this.sqliteDb.prepare('DELETE FROM wa_provider_messages WHERE instance_id = ?').run(instanceId);
+  }
+
+  recalculateCampaignStats(campaignId: string): Campaign | null {
+    const camp = this.data.campaigns.find(c => c.id === campaignId);
+    if (!camp) return null;
+    const campMsgs = this.data.messages.filter(m => m.campaignId === campaignId && m.fromMe);
+    if (campMsgs.length === 0) return camp;
+
+    const sentCount = campMsgs.filter(m => m.status === 'sent' || m.status === 'delivered' || m.status === 'read').length;
+    const deliveredCount = campMsgs.filter(m => m.status === 'delivered' || m.status === 'read').length;
+    const readCount = campMsgs.filter(m => m.status === 'read').length;
+    const failedCount = campMsgs.filter(m => m.status === 'failed').length;
+
+    return this.updateCampaign(campaignId, {
+      sentCount,
+      deliveredCount,
+      readCount,
+      failedCount
+    });
   }
 
   addMessage(message: Omit<ChatMessage, 'id' | 'timestamp'> & { id?: string; timestamp?: string }): ChatMessage {
@@ -1142,8 +1337,11 @@ class DatabaseService {
 
     const inst = this.data.instances.find(i => i.id === newMsg.instanceId);
     if (inst) {
-      if (newMsg.fromMe) inst.messagesSent++;
-      else inst.messagesReceived++;
+      if (newMsg.fromMe && (newMsg.status === 'sent' || newMsg.status === 'delivered' || newMsg.status === 'read')) {
+        inst.messagesSent++;
+      } else if (!newMsg.fromMe) {
+        inst.messagesReceived++;
+      }
     }
 
     this.saveData();

@@ -29,7 +29,9 @@ import {
   MousePointerClick,
   ShieldCheck,
   Radio,
-  AlertTriangle
+  AlertTriangle,
+  HelpCircle,
+  Loader2
 } from 'lucide-react';
 import {
   Conversation,
@@ -42,6 +44,7 @@ import {
 } from '../types';
 import { api } from '../services/api';
 import { SafeAvatar, resolveProductImageSrc } from './SafeMedia';
+import { getInstanceStatusMeta, getMessageStatusMeta } from '../utils/whatsappStatus';
 
 interface ChatViewProps {
   conversations: Conversation[];
@@ -115,15 +118,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const currentInstance = instances.find(i => i.id === currentConv?.instanceId) || instances[0];
 
   useEffect(() => {
-    if (selectedConvId) {
-      api.getMessages(selectedConvId).then(msgs => {
+    if (!selectedConvId) return;
+    let active = true;
+    api.getMessages(selectedConvId).then(msgs => {
+      if (active) {
         setMessages(msgs);
         scrollToBottom();
-      });
+      }
+    });
+    if ((currentConv?.unreadCount || 0) > 0) {
       api.markConversationRead(selectedConvId);
-      setErrorMessage(null);
     }
-  }, [selectedConvId]);
+    setErrorMessage(null);
+    return () => {
+      active = false;
+    };
+  }, [selectedConvId, currentConv?.lastMessageTimestamp, currentConv?.lastMessage]);
 
   const scrollToBottom = () => {
     setTimeout(() => {
@@ -206,7 +216,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (!currentConv) return;
     setIsGeneratingAi(true);
 
-    const lastReceived = [...messages].reverse().find(m => !m.fromMe)?.content || 'Gostaria de saber mais sobre a Cloud API e preços.';
+    const lastReceived = [...messages].reverse().find(m => !m.fromMe)?.content || 'Gostaria de saber mais sobre seus planos e condições.';
 
     try {
       const suggestion = await api.getAiCopilotSuggestion(lastReceived);
@@ -254,7 +264,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return conv.status !== 'closed';
   });
 
-  const isWindowOpen = currentConv?.isWindowOpen ?? true;
+  const isInstanceConnected = currentInstance?.status === 'connected';
+  const instanceStatusMeta = getInstanceStatusMeta(currentInstance?.status);
 
   return (
     <div className="flex h-full w-full bg-[#0B1120] overflow-hidden">
@@ -429,29 +440,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
 
-            {/* 24-HOUR SERVICE WINDOW ALERT BANNER */}
-            {true && (
-              <div className={`px-4 py-2 border-b flex items-center justify-between text-xs ${
-                isWindowOpen
-                  ? 'bg-emerald-950/30 border-emerald-800/30 text-emerald-300'
-                  : 'bg-amber-950/40 border-amber-800/40 text-amber-200'
-              }`}>
+            {/* INSTANCE CONNECTIVITY NOTICE */}
+            {currentInstance && !isInstanceConnected && (
+              <div className="px-4 py-2 border-b flex items-center justify-between text-xs bg-amber-950/40 border-amber-800/40 text-amber-200">
                 <div className="flex items-center space-x-2">
-                  {isWindowOpen ? (
-                    <>
-                      <Clock className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Janela de Atendimento de 24h Aberta (Mensagens livres e conversação direta permitidas).</span>
-                    </>
-                  ) : (
-                    <>
-                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>
-                        <strong>Janela de 24h Encerrada:</strong> Mensagens livres bloqueadas pela Meta. Utilize um <strong>Template Oficial Aprovado</strong> para reengajar este contato.
-                      </span>
-                    </>
-                  )}
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    <strong>Instância "{currentInstance.name}" ({instanceStatusMeta.label}):</strong> Conecte a instância para enviar mensagens pelo WhatsApp.
+                  </span>
                 </div>
-
               </div>
             )}
             {/* Error Message Notification */}
@@ -484,7 +481,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <div className="space-y-2">
                           <div className="flex items-center space-x-1.5 text-emerald-400 font-bold text-[10px] uppercase">
                             <ShoppingBag className="w-3.5 h-3.5" />
-                            <span>Produto do Catálogo Meta Commerce</span>
+                            <span>Produto do Catálogo</span>
                           </div>
                           {msg.productData.imageUrl && (
                             <img
@@ -575,17 +572,29 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       {/* Status & Time */}
                       <div className="flex items-center justify-end space-x-1 mt-1 text-[10px] text-gray-400">
                         <span>{new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                        {isMe && (
-                          <span>
-                            {msg.status === 'read' ? (
-                              <CheckCheck className="w-3.5 h-3.5 text-blue-400" />
-                            ) : msg.status === 'delivered' ? (
-                              <CheckCheck className="w-3.5 h-3.5 text-gray-400" />
-                            ) : (
-                              <Check className="w-3.5 h-3.5 text-gray-400" />
-                            )}
-                          </span>
-                        )}
+                        {isMe && (() => {
+                          const statusMeta = getMessageStatusMeta(msg.status);
+                          const title = msg.deliveryError ? `${statusMeta.title}: ${msg.deliveryError}` : statusMeta.title;
+                          return (
+                            <span title={title} className="inline-flex items-center gap-0.5">
+                              {msg.status === 'read' ? (
+                                <CheckCheck className="w-3.5 h-3.5 text-sky-400" />
+                              ) : msg.status === 'delivered' ? (
+                                <CheckCheck className="w-3.5 h-3.5 text-gray-300" />
+                              ) : msg.status === 'sent' ? (
+                                <Check className="w-3.5 h-3.5 text-gray-300" />
+                              ) : msg.status === 'sending' ? (
+                                <Loader2 className="w-3 h-3 text-indigo-300 animate-spin" />
+                              ) : msg.status === 'failed' ? (
+                                <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
+                              ) : msg.status === 'delivery_unknown' ? (
+                                <HelpCircle className="w-3.5 h-3.5 text-amber-400" />
+                              ) : (
+                                <Clock className="w-3 h-3 text-gray-400" />
+                              )}
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -620,7 +629,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <div className="flex items-center space-x-2">
                 <textarea
                   value={inputText}
-                  disabled={!isWindowOpen}
+                  disabled={!isInstanceConnected}
                   onChange={e => setInputText(e.target.value)}
                   onKeyDown={e => {
                     if (e.key === 'Enter' && !e.shiftKey) {
@@ -630,8 +639,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   }}
                   rows={1}
                   placeholder={
-                    !isWindowOpen
-                      ? 'Janela de 24h fechada. Receba mensagens, mas o envio livre está bloqueado.'
+                    !isInstanceConnected
+                      ? `Instância ${instanceStatusMeta.label.toLowerCase()}. Conecte para enviar mensagens.`
                       : 'Digite uma mensagem (Pressione Enter para enviar)...'
                   }
                   className="flex-1 bg-[#1E293B] border border-[#334155] rounded-xl px-4 py-2.5 text-xs text-white placeholder-gray-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 resize-none max-h-28 disabled:opacity-50"
@@ -640,7 +649,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 {inputText.trim() ? (
                   <button
                     onClick={() => handleSendMessage()}
-                    disabled={isSending || !isWindowOpen}
+                    disabled={isSending || !isInstanceConnected}
                     className="p-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition disabled:opacity-50"
                   >
                     <Send className="w-4 h-4" />
@@ -648,7 +657,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 ) : (
                   <button
                     onClick={() => handleSendMessage('🎤 [Áudio gravado: 0:14]')}
-                    disabled={!isWindowOpen}
+                    disabled={!isInstanceConnected}
                     className="p-2.5 rounded-xl bg-[#1E293B] hover:bg-[#283548] text-gray-300 hover:text-emerald-400 border border-[#334155] transition disabled:opacity-50"
                     title="Gravar áudio"
                   >
@@ -772,7 +781,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-[#1E293B]">
               <div className="flex items-center space-x-2 text-emerald-400">
                 <ShoppingBag className="w-5 h-5" />
-                <h3 className="text-sm font-bold text-white">Compartilhar Produto do Catálogo Meta Commerce</h3>
+                <h3 className="text-sm font-bold text-white">Compartilhar Produto do Catálogo</h3>
               </div>
               <button onClick={() => setCatalogModalOpen(false)} className="text-gray-400 hover:text-white">
                 <X className="w-4 h-4" />

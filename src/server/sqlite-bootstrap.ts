@@ -142,7 +142,8 @@ export const SQLITE_TABLES = [
   'products',
   'templates',
   'flows',
-  'campaigns'
+  'campaigns',
+  'wa_provider_messages'
 ] as const;
 
 export function applySqliteSchema(sqliteDb: DatabaseSync, env: PlatformDetectionResult): void {
@@ -372,6 +373,17 @@ export function applySqliteSchema(sqliteDb: DatabaseSync, env: PlatformDetection
       instance_id TEXT NOT NULL,
       data_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS wa_provider_messages (
+      instance_id TEXT NOT NULL,
+      provider_message_id TEXT NOT NULL,
+      remote_jid TEXT NOT NULL,
+      from_me INTEGER NOT NULL,
+      raw_message_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (instance_id, provider_message_id, remote_jid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_wa_provider_msgs_lookup ON wa_provider_messages(instance_id, provider_message_id);
   `);
 
   const now = new Date().toISOString();
@@ -427,7 +439,8 @@ function migrateTableColumns(sqliteDb: DatabaseSync): void {
     products: [],
     templates: [],
     flows: [],
-    campaigns: []
+    campaigns: [],
+    wa_provider_messages: []
   };
 
   for (const [table, columns] of Object.entries(expectedColumns)) {
