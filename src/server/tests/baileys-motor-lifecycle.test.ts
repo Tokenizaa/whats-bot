@@ -146,29 +146,25 @@ describe('Baileys Motor & Session Lifecycle', () => {
       });
       const inst = ctx.instances.createInstance(admin.user, { name: 'Suporte' });
 
-      // Two overlapping connect attempts serialized by single-flight lock
+      // Concurrent/repeated connect requests must reuse the same socket.
       await Promise.all([
         ctx.instances.connect(admin.user, inst.id),
         ctx.instances.connect(admin.user, inst.id),
       ]);
 
-      assert.equal(createdSockets.length, 2);
-      const staleSock = createdSockets[0];
-      const activeSock = createdSockets[1];
+      assert.equal(createdSockets.length, 1);
+      const activeSock = createdSockets[0];
 
-      // Connect active socket
       activeSock.user = { id: '5511988887777@s.whatsapp.net' };
       await activeSock.emit({ 'connection.update': { connection: 'open' } });
       assert.equal(ctx.instances.getInstanceById(inst.id)!.status, 'connected');
+      assert.equal(ctx.motor.isInstanceConnected(inst.id), true);
 
-      // Stale socket emitting a late close event MUST be ignored!
-      await staleSock.emit({
-        'connection.update': {
-          connection: 'close',
-          lastDisconnect: { error: new Boom('stale close', { statusCode: 408 }), date: new Date() },
-        },
-      });
-      assert.equal(ctx.instances.getInstanceById(inst.id)!.status, 'connected');
+      // A later manual connect must not tear down a healthy WhatsApp session.
+      await ctx.instances.connect(admin.user, inst.id);
+      assert.equal(createdSockets.length, 1);
+      assert.equal(activeSock.endedWith, null);
+      assert.equal(ctx.motor.isInstanceConnected(inst.id), true);
 
       // Transient restartRequired on active socket schedules reconnect and keeps creds
       await activeSock.emit({
