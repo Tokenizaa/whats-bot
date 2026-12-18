@@ -17,8 +17,13 @@ export function useRealtimeEvents(
 
     const connect = () => {
       if (cancelled) return;
+      const configuredWsUrl = (import.meta.env.VITE_WS_URL ?? '').trim();
+      const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws`;
+      const derivedWsUrl = apiBaseUrl
+        ? `${apiBaseUrl.replace(/^http/i, 'ws')}/ws`
+        : `${protocol}//${window.location.host}/ws`;
+      const url = configuredWsUrl || derivedWsUrl;
       socket = new WebSocket(url);
 
       socket.onopen = () => {
