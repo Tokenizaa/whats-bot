@@ -18,6 +18,13 @@ import type {
   UserRole,
 } from '../../shared/contracts';
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+function apiUrl(path: string): string {
+  if (!API_BASE_URL) return path;
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 class ApiClient {
   private token: string | null = null;
   private onUnauthorized: (() => void) | null = null;
@@ -43,7 +50,7 @@ class ApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    const res = await fetch(path, { ...init, headers });
+    const res = await fetch(apiUrl(path), { ...init, headers });
     if (res.status === 401 && !path.startsWith('/api/auth/login') && !path.startsWith('/api/auth/setup-admin')) {
       this.onUnauthorized?.();
     }
@@ -211,7 +218,7 @@ class ApiClient {
     headers.set('X-File-Name', encodeURIComponent(file.name));
     headers.set('Content-Type', file.type || 'application/octet-stream');
 
-    const res = await fetch('/api/media/upload', {
+    const res = await fetch(apiUrl('/api/media/upload'), {
       method: 'POST',
       headers,
       body: file,
@@ -226,7 +233,7 @@ class ApiClient {
   async fetchMediaBlobUrl(mediaId: string): Promise<string> {
     const headers = new Headers();
     if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
-    const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}`, { headers });
+    const res = await fetch(apiUrl(`/api/media/${encodeURIComponent(mediaId)}`), { headers });
     if (!res.ok) throw new Error('Falha ao carregar mídia');
     const blob = await res.blob();
     return URL.createObjectURL(blob);
@@ -280,7 +287,7 @@ class ApiClient {
   async downloadTransitionsCsv(): Promise<void> {
     const headers = new Headers();
     if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
-    const res = await fetch('/api/operations/reports/csv', { headers });
+    const res = await fetch(apiUrl('/api/operations/reports/csv'), { headers });
     if (!res.ok) throw new Error('Falha ao exportar CSV.');
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -311,7 +318,7 @@ class ApiClient {
   async downloadBackup(id: string, filename: string): Promise<void> {
     const headers = new Headers();
     if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
-    const res = await fetch(`/api/operations/backups/${encodeURIComponent(id)}/download`, { headers });
+    const res = await fetch(apiUrl(`/api/operations/backups/${encodeURIComponent(id)}/download`), { headers });
     if (!res.ok) throw new Error('Falha ao baixar backup.');
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
