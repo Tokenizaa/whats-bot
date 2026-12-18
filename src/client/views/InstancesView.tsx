@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { LogOut, Plus, Power, QrCode, RefreshCw, Trash2, X } from 'lucide-react';
 import type { InstanceDTO, SystemLogDTO, UserDTO } from '../../shared/contracts';
 import { api } from '../services/api';
@@ -26,6 +26,31 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
 
   const canManage = currentUser.role !== 'viewer';
   const qrInstance = instances.find((i) => i.id === qrModalInstanceId) ?? null;
+
+  // WebSocket events update instantly; polling is a fallback so the QR modal
+  // still progresses if a browser proxy drops the realtime connection.
+  useEffect(() => {
+    if (
+      !qrModalInstanceId ||
+      !qrInstance ||
+      !['connecting', 'qr_ready', 'reconnecting'].includes(qrInstance.status)
+    ) {
+      return;
+    }
+
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void onRefresh()
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1500);
+
+    return () => window.clearInterval(timer);
+  }, [qrModalInstanceId, qrInstance?.status, onRefresh]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
