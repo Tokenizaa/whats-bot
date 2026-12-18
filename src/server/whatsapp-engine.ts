@@ -89,9 +89,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
-  private readonly PING_INTERVAL_MS = 25000; // 25 seconds
-  private readonly PONG_TIMEOUT_MS = 10000; // 10 seconds to receive pong
-  private readonly HEALTH_CHECK_INTERVAL_MS = 30000; // 30 seconds
+  // REMOVED: Custom ping interval - Baileys handles keep-alive natively via keepAliveIntervalMs
+  // private readonly PING_INTERVAL_MS = 25000; // 25 seconds
+  // private readonly PONG_TIMEOUT_MS = 10000; // 10 seconds to receive pong
+  // private readonly HEALTH_CHECK_INTERVAL_MS = 30000; // 30 seconds
   private isShuttingDown = false;
 
   constructor() {
@@ -109,9 +110,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     }
     console.log(`[Baileys] Diretório de sessões persistente: ${this.sessionsDir}`);
 
-    // Start global health check monitor
-    this.startHealthMonitor();
-
     // Handle graceful shutdown (WITHOUT logout to preserve credentials)
     this.setupGracefulShutdown();
 
@@ -124,7 +122,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       console.log(`[Baileys] Received ${signal}, initiating graceful shutdown (preserving credentials)...`);
       this.isShuttingDown = true;
 
-      // Stop health monitor and scheduled reconnections before closing sockets
+      // Stop scheduled reconnections before closing sockets
       for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
       this.reconnectTimers.clear();
       this.reconnectAttempts.clear();
@@ -135,7 +133,6 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         try {
           if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
-          if (session.pingInterval) clearInterval(session.pingInterval);
           if (session.socket) {
             // Close socket gracefully without logout - preserves creds.json
             // CRITICAL FIX: Use end() instead of logout() to avoid invalidating credentials
@@ -157,39 +154,24 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     process.on('SIGINT', () => shutdown('SIGINT'));
   }
 
-  private startHealthMonitor() {
-    setInterval(() => {
-      if (this.isShuttingDown) return;
-
-      for (const [instanceId, session] of this.baileysSessions.entries()) {
-        if (!session.isConnected || !session.socket) continue;
-
-        const timeSinceLastPong = Date.now() - session.lastPongReceived.getTime();
-
-        // If we haven't received a pong in time, mark as unhealthy
-        if (timeSinceLastPong > this.PONG_TIMEOUT_MS * 2) {
-          if (session.connectionHealthy) {
-            console.warn(`[Baileys:${instanceId}] Connection unhealthy - no pong received for ${timeSinceLastPong}ms`);
-            session.connectionHealthy = false;
-          }
-
-          // If too many consecutive failures, force reconnect
-          if (session.consecutiveFailures >= 3) {
-            console.error(`[Baileys:${instanceId}] Too many consecutive failures, forcing reconnect...`);
-            this.forceReconnect(instanceId);
-          }
-        }
-      }
-    }, this.HEALTH_CHECK_INTERVAL_MS);
+  private calculateRetryDelay(retryCount: number): number {
+    // Exponential backoff with jitter: base * 2^retry + random(0, 1000)
+    const delay = Math.min(
+      this.BASE_RETRY_DELAY_MS * Math.pow(2, retryCount),
+      this.MAX_RETRY_DELAY_MS
+    );
+    return delay + Math.floor(Math.random() * 1000);
   }
 
   private async forceReconnect(instanceId: string) {
     const session = this.baileysSessions.get(instanceId);
     if (!session) return;
 
-    // Clear existing timers
-    if (session.pingInterval) clearInterval(session.pingInterval);
-    if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
+    // Clear existing timers and clean up reconnectTimers Map
+    if (session.reconnectTimeout) {
+      clearTimeout(session.reconnectTimeout);
+      this.reconnectTimers.delete(instanceId);
+    }
 
     // CRITICAL FIX: Close socket gracefully without logout to preserve credentials
     try {
@@ -203,67 +185,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     this.handleReconnection(instanceId);
   }
 
-  private calculateRetryDelay(retryCount: number): number {
-    // Exponential backoff with jitter: base * 2^retry + random(0, 1000)
-    const delay = Math.min(
-      this.BASE_RETRY_DELAY_MS * Math.pow(2, retryCount),
-      this.MAX_RETRY_DELAY_MS
-    );
-    return delay + Math.floor(Math.random() * 1000);
-  }
-
-  private startPingInterval(instanceId: string) {
-    const session = this.baileysSessions.get(instanceId);
-    if (!session || !session.socket) return;
-
-    // Clear any existing ping interval
-    if (session.pingInterval) clearInterval(session.pingInterval);
-
-    session.lastPongReceived = new Date();
-    session.connectionHealthy = true;
-    session.consecutiveFailures = 0;
-
-    session.pingInterval = setInterval(async () => {
-      if (this.isShuttingDown || !session.isConnected || !session.socket) {
-        if (session.pingInterval) clearInterval(session.pingInterval);
-        return;
-      }
-
-      try {
-        // Send a ping using Baileys' built-in mechanism
-        await session.socket.query({
-          tag: 'iq',
-          attrs: {
-            to: session.socket.user?.id || 's.whatsapp.net',
-            type: 'get',
-            id: `ping_${Date.now()}`,
-            xmlns: 'w:p'
-          },
-          content: [{ tag: 'ping', attrs: {} }]
-        });
-
-        // Query succeeded = pong received
-        session.lastPongReceived = new Date();
-        session.consecutiveFailures = 0;
-        session.connectionHealthy = true;
-      } catch (err) {
-        session.consecutiveFailures++;
-        console.warn(`[Baileys:${instanceId}] Ping failed (${session.consecutiveFailures}/3):`, err instanceof Error ? err.message : err);
-
-        if (session.consecutiveFailures >= 3) {
-          console.error(`[Baileys:${instanceId}] Connection lost after ping failures, triggering reconnect...`);
-          clearInterval(session.pingInterval!);
-          this.handleReconnection(instanceId);
-        }
-      }
-    }, this.PING_INTERVAL_MS);
-
-    // Don't prevent process exit
-    session.pingInterval.unref?.();
-  }
-
   private handleReconnection(instanceId: string) {
-    if (this.isShuttingDown || this.reconnectTimers.has(instanceId)) return;
+    if (this.isShuttingDown) return;
 
     const instance = db.getInstance(instanceId);
     if (!instance || instance.provider !== 'baileys') return;
@@ -434,14 +357,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
     // 2. Fallback: Search database for message with matching providerMessageId
     // This handles cases where server restarted and in-memory mapping was lost
-    const messages = db.getMessages('').filter(m =>
-      m.instanceId === instanceId && m.providerMessageId === baileysMessageId
-    );
-    if (messages.length > 0) {
+    const message = db.findMessageByProviderId(instanceId, baileysMessageId);
+    if (message) {
       // Restore the in-memory mapping for future lookups
-      session.messageIdMap.set(messages[0].id, baileysMessageId);
-      console.log(`[Baileys:${instanceId}] Restored message mapping from DB: ${messages[0].id} -> ${baileysMessageId}`);
-      return messages[0].id;
+      session.messageIdMap.set(message.id, baileysMessageId);
+      console.log(`[Baileys:${instanceId}] Restored message mapping from DB: ${message.id} -> ${baileysMessageId}`);
+      return message.id;
     }
 
     // 3. Also check by providerJid + content as last resort (for messages without providerMessageId)
@@ -725,7 +646,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrCode = undefined;
           session.phone = phone;
 
-          this.startPingInterval(instanceId);
+          // Baileys handles keep-alive natively via keepAliveIntervalMs (30s)
+          // No custom ping interval needed
 
           this.broadcast('instance.updated', { instanceId, status: 'connected', phone, jid: connectedJid });
           await this.dispatchWebhooks('instance.connected', { instanceId, phone, jid: connectedJid });
@@ -1291,7 +1213,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       }
     }
 
-    // If we got a real Baileys message ID, update the message with provider info and set status to 'sent'
+    // If we got a real Baileys message ID, update the message with provider info
+    // Status remains 'pending' until WhatsApp confirms delivery via receipt
     if (baileysMessageId) {
       const jid = `${cleanPhone}@s.whatsapp.net`;
 
@@ -1304,14 +1227,15 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
       // CRITICAL: Persist providerMessageId and providerJid to database
       // This ensures receipt matching works even after server restart
+      // Status stays 'pending' - 'delivered' will be set when WhatsApp confirms via receipt
       db.updateMessage(message.id, {
         providerMessageId: baileysMessageId,
-        providerJid: jid,
-        status: 'sent' // Explicit 'sent' status when Baileys accepts the message
+        providerJid: jid
+        // status remains 'pending' until delivery receipt received
       });
 
-      // Broadcast status update to UI
-      this.broadcast('message.status', { instanceId, messageId: message.id, status: 'sent' });
+      // Broadcast status update to UI (still pending)
+      this.broadcast('message.status', { instanceId, messageId: message.id, status: 'pending' });
 
       db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}] (Baileys ID: ${baileysMessageId})`);
     } else {
@@ -1481,12 +1405,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       status: 'pending'
     });
 
-    // If Baileys send succeeded, update with provider info and set status to 'sent'
+    // If Baileys send succeeded, update with provider info
+    // Status remains 'pending' until WhatsApp confirms delivery via receipt
     if (baileysMessageId && baileysJid) {
       const updated = db.updateMessage(message.id, {
         providerMessageId: baileysMessageId,
-        providerJid: baileysJid,
-        status: 'sent'
+        providerJid: baileysJid
+        // status remains 'pending' until delivery receipt received
       });
       if (updated) {
         // Also update in-memory mapping for immediate receipt matching
@@ -1585,12 +1510,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       status: 'pending'
     });
 
-    // If Baileys send succeeded, update with provider info and set status to 'sent'
+    // If Baileys send succeeded, update with provider info
+    // Status remains 'pending' until WhatsApp confirms delivery via receipt
     if (baileysMessageId && baileysJid) {
       const updated = db.updateMessage(message.id, {
         providerMessageId: baileysMessageId,
-        providerJid: baileysJid,
-        status: 'sent'
+        providerJid: baileysJid
+        // status remains 'pending' until delivery receipt received
       });
       if (updated) {
         // Also update in-memory mapping for immediate receipt matching

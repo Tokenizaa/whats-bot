@@ -704,32 +704,15 @@ class DatabaseService {
     try {
       this.sqliteDb.exec('BEGIN IMMEDIATE');
 
-      this.sqliteDb.exec(`
-        DELETE FROM instances;
-        DELETE FROM contacts;
-        DELETE FROM conversations;
-        DELETE FROM messages;
-        DELETE FROM pipelines;
-        DELETE FROM leads;
-        DELETE FROM automations;
-        DELETE FROM chatbot_config;
-        DELETE FROM webhooks;
-        DELETE FROM webhook_logs;
-        DELETE FROM users;
-        DELETE FROM auth_users;
-        DELETE FROM auth_sessions;
-        DELETE FROM api_keys;
-        DELETE FROM system_logs;
-        DELETE FROM products;
-        DELETE FROM campaigns;
-      `);
+      // Use UPSERT (INSERT OR REPLACE) for efficient incremental persistence
+      // This avoids full table DELETE/INSERT and reduces contention
 
-      const insInstance = this.sqliteDb.prepare(`
-        INSERT INTO instances (id, name, provider, phone, status, qr_code, pairing_code, profile_name, profile_pic_url, battery_level, uptime_seconds, created_at, updated_at, last_connected_at, failure_reason, messages_sent, messages_received, data_json)
+      const upsertInstance = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO instances (id, name, provider, phone, status, qr_code, pairing_code, profile_name, profile_pic_url, battery_level, uptime_seconds, created_at, updated_at, last_connected_at, failure_reason, messages_sent, messages_received, data_json)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const i of data.instances) {
-        insInstance.run(
+        upsertInstance.run(
           i.id,
           i.name || 'Instância WhatsApp',
           i.provider || 'baileys',
@@ -751,12 +734,12 @@ class DatabaseService {
         );
       }
 
-      const insContact = this.sqliteDb.prepare(`
-        INSERT INTO contacts (id, name, phone, email, company, opt_in_status, data_json, created_at)
+      const upsertContact = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO contacts (id, name, phone, email, company, opt_in_status, data_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const c of data.contacts) {
-        insContact.run(
+        upsertContact.run(
           c.id,
           c.name || 'Contato',
           c.phone || '',
@@ -768,12 +751,12 @@ class DatabaseService {
         );
       }
 
-      const insConv = this.sqliteDb.prepare(`
-        INSERT INTO conversations (id, instance_id, contact_id, contact_phone, status, is_window_open, data_json, updated_at)
+      const upsertConv = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO conversations (id, instance_id, contact_id, contact_phone, status, is_window_open, data_json, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const conv of data.conversations) {
-        insConv.run(
+        upsertConv.run(
           conv.id,
           conv.instanceId || '',
           conv.contactId || '',
@@ -785,35 +768,35 @@ class DatabaseService {
         );
       }
 
-      const insMsg = this.sqliteDb.prepare(`
-        INSERT INTO messages (id, conversation_id, instance_id, from_me, type, content, status, timestamp, data_json)
+      const upsertMsg = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO messages (id, conversation_id, instance_id, from_me, type, content, status, timestamp, data_json)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const m of data.messages) {
-        insMsg.run(
+        upsertMsg.run(
           m.id,
           m.conversationId || '',
           m.instanceId || '',
           m.fromMe ? 1 : 0,
           m.type || 'text',
           m.content || '',
-          m.status || 'sent',
+          m.status || 'pending',
           m.timestamp || new Date().toISOString(),
           JSON.stringify(m)
         );
       }
 
-      const insPipe = this.sqliteDb.prepare(`INSERT INTO pipelines (id, name, is_default, data_json) VALUES (?, ?, ?, ?)`);
+      const upsertPipe = this.sqliteDb.prepare(`INSERT OR REPLACE INTO pipelines (id, name, is_default, data_json) VALUES (?, ?, ?, ?)`);
       for (const p of data.pipelines) {
-        insPipe.run(p.id, p.name || 'Funil', p.isDefault ? 1 : 0, JSON.stringify(p));
+        upsertPipe.run(p.id, p.name || 'Funil', p.isDefault ? 1 : 0, JSON.stringify(p));
       }
 
-      const insLead = this.sqliteDb.prepare(`
-        INSERT INTO leads (id, title, contact_id, stage_id, value, priority, data_json, updated_at)
+      const upsertLead = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO leads (id, title, contact_id, stage_id, value, priority, data_json, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const l of data.leads) {
-        insLead.run(
+        upsertLead.run(
           l.id,
           l.title || 'Lead',
           l.contactId || '',
@@ -825,42 +808,42 @@ class DatabaseService {
         );
       }
 
-      const insAuto = this.sqliteDb.prepare(`
-        INSERT INTO automations (id, title, is_active, trigger_type, execution_count, data_json)
+      const upsertAuto = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO automations (id, title, is_active, trigger_type, execution_count, data_json)
         VALUES (?, ?, ?, ?, ?, ?)
       `);
       for (const a of data.automations) {
-        insAuto.run(a.id, a.title || 'Automação', a.isActive ? 1 : 0, a.trigger || 'message_received', a.executionCount || 0, JSON.stringify(a));
+        upsertAuto.run(a.id, a.title || 'Automação', a.isActive ? 1 : 0, a.trigger || 'message_received', a.executionCount || 0, JSON.stringify(a));
       }
 
       this.sqliteDb
-        .prepare(`INSERT INTO chatbot_config (id, data_json, updated_at) VALUES ('default', ?, ?)`)
+        .prepare(`INSERT OR REPLACE INTO chatbot_config (id, data_json, updated_at) VALUES ('default', ?, ?)`)
         .run(JSON.stringify(data.chatbot), new Date().toISOString());
 
-      const insWh = this.sqliteDb.prepare(`INSERT INTO webhooks (id, url, is_active, data_json) VALUES (?, ?, ?, ?)`);
+      const upsertWh = this.sqliteDb.prepare(`INSERT OR REPLACE INTO webhooks (id, url, is_active, data_json) VALUES (?, ?, ?, ?)`);
       for (const w of data.webhooks) {
-        insWh.run(w.id, w.url || '', w.isActive ? 1 : 0, JSON.stringify(w));
+        upsertWh.run(w.id, w.url || '', w.isActive ? 1 : 0, JSON.stringify(w));
       }
 
-      const insWhLog = this.sqliteDb.prepare(`
-        INSERT INTO webhook_logs (id, webhook_id, event, status_code, timestamp, data_json)
+      const upsertWhLog = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO webhook_logs (id, webhook_id, event, status_code, timestamp, data_json)
         VALUES (?, ?, ?, ?, ?, ?)
       `);
       for (const wl of data.webhookLogs) {
-        insWhLog.run(wl.id, wl.webhookId || '', wl.event || '', wl.statusCode ?? 200, wl.timestamp || new Date().toISOString(), JSON.stringify(wl));
+        upsertWhLog.run(wl.id, wl.webhookId || '', wl.event || '', wl.statusCode ?? 200, wl.timestamp || new Date().toISOString(), JSON.stringify(wl));
       }
 
-      const insUser = this.sqliteDb.prepare(`INSERT INTO users (id, name, email, role, status, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
+      const upsertUser = this.sqliteDb.prepare(`INSERT OR REPLACE INTO users (id, name, email, role, status, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
       for (const u of data.users) {
-        insUser.run(u.id, u.name || '', u.email || '', u.role || 'agent', u.status || 'active', JSON.stringify(u));
+        upsertUser.run(u.id, u.name || '', u.email || '', u.role || 'agent', u.status || 'active', JSON.stringify(u));
       }
 
-      const insAuthUser = this.sqliteDb.prepare(`
-        INSERT INTO auth_users (id, name, email, role, status, avatar, password_hash, last_login_at, data_json, created_at, updated_at)
+      const upsertAuthUser = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO auth_users (id, name, email, role, status, avatar, password_hash, last_login_at, data_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const u of data.authUsers) {
-        insAuthUser.run(
+        upsertAuthUser.run(
           u.id,
           u.name || '',
           u.email || '',
@@ -875,12 +858,12 @@ class DatabaseService {
         );
       }
 
-      const insAuthSession = this.sqliteDb.prepare(`
-        INSERT INTO auth_sessions (id, user_id, token, refresh_token, expires_at, data_json, created_at)
+      const upsertAuthSession = this.sqliteDb.prepare(`
+        INSERT OR REPLACE INTO auth_sessions (id, user_id, token, refresh_token, expires_at, data_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of data.authSessions) {
-        insAuthSession.run(
+        upsertAuthSession.run(
           s.id,
           s.userId,
           s.token,
@@ -891,24 +874,24 @@ class DatabaseService {
         );
       }
 
-      const insKey = this.sqliteDb.prepare(`INSERT INTO api_keys (id, name, prefix, key_masked, data_json) VALUES (?, ?, ?, ?, ?)`);
+      const upsertKey = this.sqliteDb.prepare(`INSERT OR REPLACE INTO api_keys (id, name, prefix, key_masked, data_json) VALUES (?, ?, ?, ?, ?)`);
       for (const k of data.apiKeys) {
-        insKey.run(k.id, k.name || '', k.prefix || '', k.keyMasked || '', JSON.stringify(k));
+        upsertKey.run(k.id, k.name || '', k.prefix || '', k.keyMasked || '', JSON.stringify(k));
       }
 
-      const insLog = this.sqliteDb.prepare(`INSERT INTO system_logs (id, level, module, message, timestamp, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
+      const upsertLog = this.sqliteDb.prepare(`INSERT OR REPLACE INTO system_logs (id, level, module, message, timestamp, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
       for (const lg of data.logs) {
-        insLog.run(lg.id, lg.level || 'info', lg.module || 'crm', lg.message || '', lg.timestamp || new Date().toISOString(), JSON.stringify(lg));
+        upsertLog.run(lg.id, lg.level || 'info', lg.module || 'crm', lg.message || '', lg.timestamp || new Date().toISOString(), JSON.stringify(lg));
       }
 
-      const insProd = this.sqliteDb.prepare(`INSERT INTO products (id, title, sku, price, in_stock, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
+      const upsertProd = this.sqliteDb.prepare(`INSERT OR REPLACE INTO products (id, title, sku, price, in_stock, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
       for (const pr of data.products) {
-        insProd.run(pr.id, pr.title || '', pr.sku || '', pr.price ?? 0, pr.inStock ? 1 : 0, JSON.stringify(pr));
+        upsertProd.run(pr.id, pr.title || '', pr.sku || '', pr.price ?? 0, pr.inStock ? 1 : 0, JSON.stringify(pr));
       }
 
-      const insCamp = this.sqliteDb.prepare(`INSERT INTO campaigns (id, name, status, instance_id, data_json) VALUES (?, ?, ?, ?, ?)`);
+      const upsertCamp = this.sqliteDb.prepare(`INSERT OR REPLACE INTO campaigns (id, name, status, instance_id, data_json) VALUES (?, ?, ?, ?, ?)`);
       for (const cp of data.campaigns) {
-        insCamp.run(cp.id, cp.name || '', cp.status || 'draft', cp.instanceId || '', JSON.stringify(cp));
+        upsertCamp.run(cp.id, cp.name || '', cp.status || 'draft', cp.instanceId || '', JSON.stringify(cp));
       }
 
       this.sqliteDb.exec('COMMIT');
