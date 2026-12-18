@@ -13,6 +13,8 @@ import type {
 class MockMsgSocket implements ManagedBaileysSocket {
   public user = { id: '5511999990000@s.whatsapp.net', name: 'Canal' };
   public shouldFailSend = false;
+  public sentTargets: string[] = [];
+  public onSendEcho?: (jid: string, text: string, providerMessageId: string) => Promise<void>;
   public handlers: Array<(events: Partial<BaileysEventMap>) => void | Promise<void>> = [];
   private seq = 0;
 
@@ -34,13 +36,23 @@ class MockMsgSocket implements ManagedBaileysSocket {
   async end() {}
   async logout() {}
 
-  async sendMessage(jid: string) {
+  async sendMessage(jid: string, content: unknown) {
     if (this.shouldFailSend) {
       throw new Error('Falha de transporte simulada');
     }
     this.seq++;
+    const providerMessageId = `MSG_OUT_${this.seq}`;
+    this.sentTargets.push(jid);
+    const text =
+      content && typeof content === 'object' && 'text' in content
+        ? String((content as { text: unknown }).text)
+        : '';
+    if (this.onSendEcho) {
+      await this.onSendEcho(jid, text, providerMessageId);
+    }
     return {
-      key: { remoteJid: jid, fromMe: true, id: `MSG_OUT_${this.seq}` },
+      key: { remoteJid: jid, fromMe: true, id: providerMessageId },
+      message: text ? { conversation: text } : undefined,
       messageTimestamp: Math.floor(Date.now() / 1000),
     };
   }
@@ -79,6 +91,20 @@ describe('Messaging State Machine, Delivery Audit & PN/LID Correlation', () => {
       const inst = ctx.instances.createInstance(admin.user, { name: 'Atendimento' });
       await ctx.instances.connect(admin.user, inst.id);
       await sock.emit({ 'connection.update': { connection: 'open' } });
+      sock.onSendEcho = async (jid, text, providerMessageId) => {
+        await sock.emit({
+          'messages.upsert': {
+            type: 'notify',
+            messages: [
+              {
+                key: { remoteJid: jid, fromMe: true, id: providerMessageId },
+                message: { conversation: text },
+                messageTimestamp: Math.floor(Date.now() / 1000),
+              } as never,
+            ],
+          },
+        });
+      };
 
       // Send message -> MUST stop at 'sent', NEVER 'delivered' or 'read'
       const msg = await ctx.messages.sendOutbound(
@@ -92,6 +118,11 @@ describe('Messaging State Machine, Delivery Audit & PN/LID Correlation', () => {
 
       assert.equal(msg.state, 'sent');
       assert.equal(msg.providerMessageId, 'MSG_OUT_1');
+      assert.deepEqual(sock.sentTargets, ['5511977776666@s.whatsapp.net']);
+      const visibleCopies = ctx.messages
+        .listMessages(msg.conversationId)
+        .filter((item) => item.providerMessageId === 'MSG_OUT_1');
+      assert.equal(visibleCopies.length, 1, 'outbound Baileys echo must reconcile with the pending row');
 
       let transitions = ctx.messages.getMessageTransitions(msg.id);
       assert.deepEqual(
@@ -217,6 +248,23 @@ describe('Messaging State Machine, Delivery Audit & PN/LID Correlation', () => {
       assert.equal(maria.pnJid, '5531999995555@s.whatsapp.net');
       assert.equal(maria.lidJid, '9988776655@lid');
       assert.equal(maria.canonicalJid, '5531999995555@s.whatsapp.net');
+
+      // A real inbound media event must remain visible even when its download failed.
+      const mediaEvent = ctx.messages.recordProviderMessage({
+        instanceId: inst.id,
+        waMessage: {
+          key: {
+            remoteJid: '5531999994444@s.whatsapp.net',
+            fromMe: false,
+            id: 'IN_IMAGE_NO_DOWNLOAD',
+          },
+          message: { imageMessage: { mimetype: 'image/jpeg' } },
+          messageTimestamp: Math.floor(Date.now() / 1000),
+        } as never,
+      });
+      assert.ok(mediaEvent);
+      assert.equal(mediaEvent.messageType, 'image');
+      assert.match(mediaEvent.body, /Conteúdo recebido/);
     } finally {
       await ctx.shutdown();
     }
