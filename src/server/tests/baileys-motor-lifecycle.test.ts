@@ -155,10 +155,29 @@ describe('Baileys Motor & Session Lifecycle', () => {
       assert.equal(createdSockets.length, 1);
       const activeSock = createdSockets[0];
 
+      await assert.rejects(
+        () =>
+          ctx.motor.sendViaInstance({
+            instanceId: inst.id,
+            remoteJid: '5511988887777@s.whatsapp.net',
+            messageType: 'text',
+            body: 'não enviar antes de open',
+          }),
+        /não está conectada/
+      );
+
       activeSock.user = { id: '5511988887777@s.whatsapp.net' };
       await activeSock.emit({ 'connection.update': { connection: 'open' } });
       assert.equal(ctx.instances.getInstanceById(inst.id)!.status, 'connected');
       assert.equal(ctx.motor.isInstanceConnected(inst.id), true);
+
+      const sent = await ctx.motor.sendViaInstance({
+        instanceId: inst.id,
+        remoteJid: '5511988887777@s.whatsapp.net',
+        messageType: 'text',
+        body: 'teste de envio após open',
+      });
+      assert.equal(sent.providerMessageId, 'WA_1');
 
       // A later manual connect must not tear down a healthy WhatsApp session.
       await ctx.instances.connect(admin.user, inst.id);
