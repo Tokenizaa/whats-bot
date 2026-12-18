@@ -7,6 +7,7 @@ export type InstanceStatus =
   | 'qrcode'            // Aguardando leitura do QR Code
   | 'connected'         // Conectado (confirmação efetiva do Baileys)
   | 'reconnecting'      // Reconectando após queda de conexão
+  | 'restoring'         // Restaurando sessão existente (startup com credenciais salvas)
   | 'error';            // Falha na conexão
 
 export interface WhatsAppInstance {

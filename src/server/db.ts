@@ -1120,6 +1120,12 @@ class DatabaseService {
     return message;
   }
 
+  findMessageByProviderId(instanceId: string, providerMessageId: string): ChatMessage | null {
+    return this.data.messages.find(m =>
+      m.instanceId === instanceId && m.providerMessageId === providerMessageId
+    ) || null;
+  }
+
   addMessage(message: Omit<ChatMessage, 'id' | 'timestamp'> & { id?: string; timestamp?: string }): ChatMessage {
     const newMsg: ChatMessage = {
       id: message.id || `msg-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
@@ -1148,6 +1154,14 @@ class DatabaseService {
 
     this.saveData();
     return newMsg;
+  }
+
+  updateMessage(id: string, updates: Partial<ChatMessage>): ChatMessage | null {
+    const idx = this.data.messages.findIndex(m => m.id === id);
+    if (idx === -1) return null;
+    this.data.messages[idx] = { ...this.data.messages[idx], ...updates };
+    this.saveData();
+    return this.data.messages[idx];
   }
 
   // --- Products Catalog ---

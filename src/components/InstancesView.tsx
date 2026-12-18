@@ -29,6 +29,7 @@ const STATUS_LABEL: Record<string, { label: string; color: string; bg: string; b
   qrcode: { label: 'Aguardando QR Code', color: 'text-indigo-400', bg: 'bg-indigo-900/20', border: 'border-indigo-500/30', dot: 'bg-indigo-500 animate-pulse' },
   connected: { label: 'Conectado', color: 'text-emerald-400', bg: 'bg-emerald-900/20', border: 'border-emerald-500/30', dot: 'bg-emerald-500' },
   reconnecting: { label: 'Reconectando', color: 'text-amber-400', bg: 'bg-amber-900/20', border: 'border-amber-500/30', dot: 'bg-amber-500 animate-pulse' },
+  restoring: { label: 'Restaurando sessão', color: 'text-cyan-400', bg: 'bg-cyan-900/20', border: 'border-cyan-500/30', dot: 'bg-cyan-500 animate-pulse' },
   error: { label: 'Falha na conexão', color: 'text-rose-400', bg: 'bg-rose-900/20', border: 'border-rose-500/30', dot: 'bg-rose-500' }
 };
 
@@ -192,7 +193,7 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
       </div>
 
       {/* Resumo */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4">
           <div className="text-xs text-gray-400 uppercase tracking-wider font-semibold mb-1">Total de Instâncias</div>
           <div className="text-2xl font-bold text-white">{instances.length}</div>
@@ -204,6 +205,10 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4">
           <div className="text-xs text-indigo-400 uppercase tracking-wider font-semibold mb-1">Aguardando QR</div>
           <div className="text-2xl font-bold text-indigo-400">{instances.filter(i => i.status === 'qrcode' || i.status === 'autenticando').length}</div>
+        </div>
+        <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4">
+          <div className="text-xs text-cyan-400 uppercase tracking-wider font-semibold mb-1">Restaurando</div>
+          <div className="text-2xl font-bold text-cyan-400">{instances.filter(i => i.status === 'restoring' || i.status === 'reconnecting').length}</div>
         </div>
         <div className="bg-[#111827] border border-[#1E293B] rounded-2xl p-4">
           <div className="text-xs text-rose-400 uppercase tracking-wider font-semibold mb-1">Com Falha</div>
@@ -308,6 +313,24 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
                         <RotateCw className="w-3.5 h-3.5" />
                       </button>
                     </>
+                  ) : inst.status === 'restoring' || inst.status === 'reconnecting' ? (
+                    // Restaurando ou reconectando: não mostra botão de QR, apenas reiniciar
+                    <>
+                      <button
+                        disabled
+                        className="flex-1 flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-lg bg-gray-600 text-white text-xs font-semibold opacity-60 cursor-not-allowed"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>{inst.status === 'restoring' ? 'Restaurando...' : 'Reconectando...'}</span>
+                      </button>
+                      <button
+                        onClick={() => handleRestart(inst.id)}
+                        className="p-2 rounded-lg bg-[#1E293B] hover:bg-[#283548] text-gray-300 hover:text-white transition"
+                        title="Forçar reinício"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                    </>
                   ) : (
                     <>
                       <button
@@ -364,7 +387,13 @@ export const InstancesView: React.FC<InstancesViewProps> = ({
             </p>
 
             {/* QR Code carregado via SSE: o qrCode vem do estado da instância */}
-            {(!liveInstance || liveQrCode === undefined) && liveInstance ? (
+            {liveInstance && (liveInstance.status === 'restoring' || liveInstance.status === 'reconnecting') ? (
+              <div className="py-12 text-center text-gray-400 space-y-2">
+                <div className="w-8 h-8 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
+                <p className="text-xs">{liveInstance.status === 'restoring' ? 'Restaurando sessão existente...' : 'Reconectando ao WhatsApp...'}</p>
+                <p className="text-[10px] text-gray-500">Aguarde, não é necessário escanear QR Code.</p>
+              </div>
+            ) : (!liveInstance || liveQrCode === undefined) && liveInstance ? (
               <div className="py-12 text-center text-gray-400 space-y-2">
                 <div className="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
                 <p className="text-xs">Gerando QR Code Baileys...</p>

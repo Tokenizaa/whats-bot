@@ -417,16 +417,21 @@ app.get('/api/instances/:id', (req, res) => {
 
 app.delete('/api/instances/:id', requirePermission('instances', 'write'), async (req, res) => {
   try {
-    if (!db.getInstance(req.params.id)) return res.status(404).json({ error: 'Instância não encontrada' });
-    // Stop the live socket and erase its auth files before deleting its DB record.
-    await whatsappEngine.disconnect(req.params.id);
-    const success = db.deleteInstance(req.params.id);
+    const instanceId = req.params.id;
+    if (!db.getInstance(instanceId)) return res.status(404).json({ error: 'Instância não encontrada' });
+    // Close Baileys socket and clean up auth files before deleting from database
+    await whatsappEngine.unpair(instanceId);
+    const success = db.deleteInstance(instanceId);
     if (!success) return res.status(404).json({ error: 'Instância não encontrada' });
     res.json({ message: 'Instância removida com sucesso' });
   } catch (err: any) {
     console.error(`[API] Failed to delete WhatsApp instance ${req.params.id}:`, err);
     res.status(500).json({ error: 'Falha ao encerrar e excluir a instância' });
   }
+});
+
+app.get('/api/instances/:id/qrcode', requirePermission('instances', 'write'), (req, res) => {
+  startInstanceConnection(req.params.id, res);
 });
 
 // Connection is asynchronous: start the Baileys socket and return immediately.
@@ -463,8 +468,9 @@ app.post('/api/instances/:id/confirm-pairing', requirePermission('instances', 'w
 
 app.post('/api/instances/:id/disconnect', requirePermission('instances', 'write'), async (req, res) => {
   try {
-    await whatsappEngine.disconnect(req.params.id);
-    res.json({ message: 'Instância desconectada' });
+    // Desconectar explicitamente (desparear) - apaga credenciais
+    await whatsappEngine.unpair(req.params.id);
+    res.json({ message: 'Instância despareada com sucesso' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -472,8 +478,9 @@ app.post('/api/instances/:id/disconnect', requirePermission('instances', 'write'
 
 app.post('/api/instances/:id/restart', requirePermission('instances', 'write'), async (req, res) => {
   try {
+    // Reiniciar socket preservando credenciais
     await whatsappEngine.restart(req.params.id);
-    res.json({ message: 'Instância reiniciada' });
+    res.json({ message: 'Instância reiniciada com sucesso' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -490,7 +497,7 @@ app.post('/api/messages/send', requirePermission('contacts', 'write'), async (re
     const msg = await whatsappEngine.sendMessage(instanceId, to, messageContent || '', type || 'text', mediaUrl, fileName);
     res.status(201).json(msg);
   } catch (err: any) {
-    const notConnected = String(err.message || '').includes('não conectada') || String(err.message || '').includes('socket não está aberto');
+    const notConnected = String(err.message || '').includes('não conectada') || String(err.message || '').includes('socket não está aberto') || err.message === 'Instância Baileys não conectada';
     res.status(notConnected ? 409 : 400).json({
       error: err.message,
       code: notConnected ? 'WHATSAPP_INSTANCE_NOT_CONNECTED' : 'MESSAGE_SEND_FAILED'
@@ -507,6 +514,9 @@ app.post('/api/messages/send-product', requirePermission('contacts', 'write'), a
     const msg = await whatsappEngine.sendProduct(instanceId, to, productId);
     res.status(201).json(msg);
   } catch (err: any) {
+    if (err.message === 'Instância Baileys não conectada') {
+      return res.status(409).json({ error: err.message, code: 'INSTANCE_NOT_CONNECTED' });
+    }
     res.status(400).json({ error: err.message });
   }
 });
@@ -956,6 +966,8 @@ app.post('/api/system/sqlite-reinstall', requireAuth(['super_admin']), (req, res
 
 app.get('/api/health', (req, res) => {
   const sqlite = db.getSqliteDiagnostics();
+  // Count actual open Baileys sockets, not just database status
+  const activeSessions = Array.from(whatsappEngine['baileysSessions'].values()).filter(s => s.isConnected).length;
   res.json({
     status: 'healthy',
     uptime: process.uptime(),

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { createRequire } from 'module';
 import QRCode from 'qrcode';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
@@ -10,6 +11,8 @@ import {
   makeCacheableSignalKeyStore,
   Browsers,
   proto,
+  jidNormalizedUser,
+  generateMessageID,
   downloadMediaMessage,
   type WAMessage,
   type AnyMessageContent,
@@ -21,11 +24,13 @@ import { normalizeContactAddress, resolveIncomingIdentity } from './whatsapp-ide
 import { validatePublicHttpUrl } from './webhook-security';
 import { db } from './db';
 import { aiService } from './ai-service';
+import { resolvePersistentStorageDir, detectPlatformEnvironment } from './sqlite-bootstrap';
 import {
   WhatsAppInstance,
   InstanceStatus,
   ChatMessage,
   MessageType,
+  MessageStatus,
   Contact,
   Conversation,
   InteractiveButton,
@@ -37,6 +42,7 @@ export const eventBus = new EventEmitter();
 export interface IWhatsAppProvider {
   connect(instanceId: string): Promise<{ qrCode?: string; pairingCode?: string }>;
   disconnect(instanceId: string): Promise<void>;
+  unpair(instanceId: string): Promise<void>;
   restart(instanceId: string): Promise<void>;
   sendMessage(instanceId: string, toPhone: string, content: string, type?: MessageType, mediaUrl?: string, fileName?: string): Promise<ChatMessage>;
   sendProduct(instanceId: string, toPhone: string, productId: string): Promise<ChatMessage>;
@@ -53,12 +59,23 @@ interface BaileysSession {
   phone?: string;
   retryCount: number;
   lastActivity: Date;
+  // Connection health monitoring
+  pingInterval?: NodeJS.Timeout;
   reconnectTimeout?: NodeJS.Timeout;
-  qrTimeout?: NodeJS.Timeout;
-  pendingCredsSave?: Promise<void>;
-  // Identificador da tentativa de conexão ativa. Usado para detectar
-  // se a sessão ainda é a tentativa válida antes de resolver o QR.
+  lastPongReceived: Date;
+  connectionHealthy: boolean;
+  consecutiveFailures: number;
+  // Unique identifier for this connection attempt. Used to detect
+  // if the session is still the valid attempt before resolving QR.
   connectionAttemptId: string;
+  // Flag to prevent multiple simultaneous reconnection attempts
+  isReconnecting: boolean;
+  // Store the real message ID mapping for receipt tracking
+  messageIdMap: Map<string, string>; // localId -> baileysId
+  // Pending credentials save promise
+  pendingCredsSave?: Promise<void>;
+  // QR timeout
+  qrTimeout?: NodeJS.Timeout;
 }
 
 export class WhatsAppEngine implements IWhatsAppProvider {
@@ -72,22 +89,30 @@ export class WhatsAppEngine implements IWhatsAppProvider {
   private readonly MAX_RETRIES = 10;
   private readonly BASE_RETRY_DELAY_MS = 5000;
   private readonly MAX_RETRY_DELAY_MS = 300000; // 5 minutes max
+  private readonly PING_INTERVAL_MS = 25000; // 25 seconds
+  private readonly PONG_TIMEOUT_MS = 10000; // 10 seconds to receive pong
+  private readonly HEALTH_CHECK_INTERVAL_MS = 30000; // 30 seconds
   private isShuttingDown = false;
 
   constructor() {
-    // Use persistent disk on Render, fallback to project sessions folder
-    const persistentDir = process.env.SQLITE_STORAGE_DIR
-      ? path.join(process.env.SQLITE_STORAGE_DIR, 'sessions')
-      : path.resolve(process.cwd(), 'sessions');
+    // Use SAME persistent directory logic as SQLite database (sqlite-bootstrap.ts)
+    // This ensures sessions and database are in the same persistent location on Render
+    const env = detectPlatformEnvironment();
+    const dataDir = process.env.SQLITE_STORAGE_DIR
+      ? process.env.SQLITE_STORAGE_DIR
+      : path.resolve(process.cwd(), 'data');
+    const storageDir = resolvePersistentStorageDir(dataDir, env);
+    this.sessionsDir = path.join(storageDir, 'sessions');
 
-    this.sessionsDir = persistentDir;
     if (!fs.existsSync(this.sessionsDir)) {
       fs.mkdirSync(this.sessionsDir, { recursive: true });
     }
+    console.log(`[Baileys] Diretório de sessões persistente: ${this.sessionsDir}`);
 
-    // Baileys already maintains its own websocket keepalive. Do not run a
-    // second, handcrafted IQ-ping loop that can misclassify a healthy socket.
-    // Handle graceful shutdown
+    // Start global health check monitor
+    this.startHealthMonitor();
+
+    // Handle graceful shutdown (WITHOUT logout to preserve credentials)
     this.setupGracefulShutdown();
 
     // Reconcile persisted instance state immediately; never expose stale "connected".
@@ -96,23 +121,25 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
   private setupGracefulShutdown() {
     const shutdown = async (signal: string) => {
-      console.log(`[Baileys] Received ${signal}, initiating graceful shutdown...`);
+      console.log(`[Baileys] Received ${signal}, initiating graceful shutdown (preserving credentials)...`);
       this.isShuttingDown = true;
 
-      // Stop scheduled reconnections before closing sockets.
+      // Stop health monitor and scheduled reconnections before closing sockets
       for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
       this.reconnectTimers.clear();
       this.reconnectAttempts.clear();
 
-      // Disconnect all sessions cleanly.
+      // Disconnect all sessions cleanly - WITHOUT logout to preserve credentials
       for (const [instanceId, session] of this.baileysSessions.entries()) {
         this.baileysSessions.delete(instanceId);
         try {
           if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
           if (session.qrTimeout) clearTimeout(session.qrTimeout);
+          if (session.pingInterval) clearInterval(session.pingInterval);
           if (session.socket) {
-            // Process shutdown must preserve the paired device credentials.
-            session.socket.end(new Error(`Process shutdown: ${signal}`));
+            // Close socket gracefully without logout - preserves creds.json
+            // CRITICAL FIX: Use end() instead of logout() to avoid invalidating credentials
+            await session.socket.end(new Error(`Process shutdown: ${signal}`)).catch(() => {});
           }
           if (session.pendingCredsSave) {
             await session.pendingCredsSave;
@@ -122,12 +149,58 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         }
       }
 
-      console.log('[Baileys] Graceful shutdown complete');
+      console.log('[Baileys] Graceful shutdown complete (credentials preserved)');
       process.exit(0);
     };
 
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('SIGINT', () => shutdown('SIGINT'));
+  }
+
+  private startHealthMonitor() {
+    setInterval(() => {
+      if (this.isShuttingDown) return;
+
+      for (const [instanceId, session] of this.baileysSessions.entries()) {
+        if (!session.isConnected || !session.socket) continue;
+
+        const timeSinceLastPong = Date.now() - session.lastPongReceived.getTime();
+
+        // If we haven't received a pong in time, mark as unhealthy
+        if (timeSinceLastPong > this.PONG_TIMEOUT_MS * 2) {
+          if (session.connectionHealthy) {
+            console.warn(`[Baileys:${instanceId}] Connection unhealthy - no pong received for ${timeSinceLastPong}ms`);
+            session.connectionHealthy = false;
+          }
+
+          // If too many consecutive failures, force reconnect
+          if (session.consecutiveFailures >= 3) {
+            console.error(`[Baileys:${instanceId}] Too many consecutive failures, forcing reconnect...`);
+            this.forceReconnect(instanceId);
+          }
+        }
+      }
+    }, this.HEALTH_CHECK_INTERVAL_MS);
+  }
+
+  private async forceReconnect(instanceId: string) {
+    const session = this.baileysSessions.get(instanceId);
+    if (!session) return;
+
+    // Clear existing timers
+    if (session.pingInterval) clearInterval(session.pingInterval);
+    if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
+
+    // CRITICAL FIX: Close socket gracefully without logout to preserve credentials
+    try {
+      await session.socket?.end(undefined).catch(() => {});
+    } catch {}
+
+    session.isConnected = false;
+    session.connectionHealthy = false;
+
+    // Trigger reconnection logic
+    this.handleReconnection(instanceId);
   }
 
   private calculateRetryDelay(retryCount: number): number {
@@ -137,6 +210,56 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       this.MAX_RETRY_DELAY_MS
     );
     return delay + Math.floor(Math.random() * 1000);
+  }
+
+  private startPingInterval(instanceId: string) {
+    const session = this.baileysSessions.get(instanceId);
+    if (!session || !session.socket) return;
+
+    // Clear any existing ping interval
+    if (session.pingInterval) clearInterval(session.pingInterval);
+
+    session.lastPongReceived = new Date();
+    session.connectionHealthy = true;
+    session.consecutiveFailures = 0;
+
+    session.pingInterval = setInterval(async () => {
+      if (this.isShuttingDown || !session.isConnected || !session.socket) {
+        if (session.pingInterval) clearInterval(session.pingInterval);
+        return;
+      }
+
+      try {
+        // Send a ping using Baileys' built-in mechanism
+        await session.socket.query({
+          tag: 'iq',
+          attrs: {
+            to: session.socket.user?.id || 's.whatsapp.net',
+            type: 'get',
+            id: `ping_${Date.now()}`,
+            xmlns: 'w:p'
+          },
+          content: [{ tag: 'ping', attrs: {} }]
+        });
+
+        // Query succeeded = pong received
+        session.lastPongReceived = new Date();
+        session.consecutiveFailures = 0;
+        session.connectionHealthy = true;
+      } catch (err) {
+        session.consecutiveFailures++;
+        console.warn(`[Baileys:${instanceId}] Ping failed (${session.consecutiveFailures}/3):`, err instanceof Error ? err.message : err);
+
+        if (session.consecutiveFailures >= 3) {
+          console.error(`[Baileys:${instanceId}] Connection lost after ping failures, triggering reconnect...`);
+          clearInterval(session.pingInterval!);
+          this.handleReconnection(instanceId);
+        }
+      }
+    }, this.PING_INTERVAL_MS);
+
+    // Don't prevent process exit
+    session.pingInterval.unref?.();
   }
 
   private handleReconnection(instanceId: string) {
@@ -202,11 +325,32 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       for (const instance of instances) {
         // Persisted DB status is not proof of a live socket. Reconcile each instance.
         const credsPath = path.join(this.sessionsDir, instance.id, 'creds.json');
-        if (fs.existsSync(credsPath)) {
-          db.updateInstance(instance.id, { status: 'reconnecting', qrCode: undefined, pairingCode: undefined });
-          this.broadcast('instance.updated', { instanceId: instance.id, status: 'reconnecting' });
-          console.log(`[Baileys] Restaurando sessão para ${instance.name} (${instance.id})`);
-          await this.connectBaileys(instance.id).catch(err => {
+        const hasPersistedCreds = fs.existsSync(credsPath);
+
+        // CRITICAL FIX: Also restore instances in 'reconnecting' state
+        // They have valid credentials and were attempting to reconnect before shutdown
+        // Restore if:
+        // 1. Has persisted credentials (previously paired session) OR
+        // 2. Status is 'connected' (active connection expected) OR
+        // 3. Status is 'error' (attempt auto-reconnection) OR
+        // 4. Status is 'reconnecting' (was reconnecting before shutdown)
+        // DO NOT auto-restore if status is 'qrcode' or 'connecting' (QR expired)
+        // DO NOT restore if status is 'disconnected' WITHOUT persisted credentials
+        const shouldRestore = hasPersistedCreds ||
+          instance.status === 'connected' ||
+          instance.status === 'error' ||
+          instance.status === 'reconnecting';
+
+        if (shouldRestore) {
+          console.log(`[Baileys] Restaurando sessão para ${instance.name} (${instance.id}) - status: ${instance.status}, temCreds: ${hasPersistedCreds}`);
+
+          // Update status to 'restoring' for UI to distinguish from new connection
+          if (hasPersistedCreds && instance.status !== 'connected') {
+            db.updateInstance(instance.id, { status: 'restoring' });
+            this.broadcast('instance.updated', { instanceId: instance.id, status: 'restoring' });
+          }
+
+          await this.connectBaileys(instance.id, 0, true).catch(err => {
             console.error(`[Baileys] Falha ao restaurar ${instance.id}:`, err.message);
             db.updateInstance(instance.id, {
               status: 'error',
@@ -216,7 +360,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             });
             this.broadcast('instance.updated', { instanceId: instance.id, status: 'error' });
             // A transient startup/network timeout must not permanently strand a valid auth state.
-            if (fs.existsSync(credsPath)) this.handleReconnection(instance.id);
+            if (hasPersistedCreds) this.handleReconnection(instance.id);
           });
         } else {
           // Remove orphaned Signal key files too; a later QR must start from a clean auth state.
@@ -224,9 +368,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           if (fs.existsSync(sessionPath)) fs.rmSync(sessionPath, { recursive: true, force: true });
           if (instance.status === 'connected' || instance.status === 'connecting' || instance.status === 'reconnecting' || instance.status === 'qrcode') {
             db.updateInstance(instance.id, {
-            status: 'disconnected',
-            qrCode: undefined,
-            pairingCode: undefined,
+              status: 'disconnected',
+              qrCode: undefined,
+              pairingCode: undefined,
               failureReason: 'Credenciais Baileys não encontradas neste armazenamento'
             });
             this.broadcast('instance.updated', { instanceId: instance.id, status: 'disconnected' });
@@ -275,6 +419,36 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     return inst.status;
   }
 
+  /**
+   * Find local message ID by Baileys message ID.
+   * Checks in-memory mapping first, then falls back to database lookup.
+   * This ensures receipt matching works even after server restart.
+   */
+  private async findLocalMessageId(instanceId: string, session: BaileysSession, baileysMessageId: string): Promise<string | null> {
+    // 1. Check in-memory mapping first (fastest)
+    for (const [localId, baileysId] of session.messageIdMap.entries()) {
+      if (baileysId === baileysMessageId) {
+        return localId;
+      }
+    }
+
+    // 2. Fallback: Search database for message with matching providerMessageId
+    // This handles cases where server restarted and in-memory mapping was lost
+    const messages = db.getMessages('').filter(m =>
+      m.instanceId === instanceId && m.providerMessageId === baileysMessageId
+    );
+    if (messages.length > 0) {
+      // Restore the in-memory mapping for future lookups
+      session.messageIdMap.set(messages[0].id, baileysMessageId);
+      console.log(`[Baileys:${instanceId}] Restored message mapping from DB: ${messages[0].id} -> ${baileysMessageId}`);
+      return messages[0].id;
+    }
+
+    // 3. Also check by providerJid + content as last resort (for messages without providerMessageId)
+    // This is less reliable but can help in edge cases
+    return null;
+  }
+
   async connect(instanceId: string): Promise<{ qrCode?: string; pairingCode?: string }> {
     const instance = db.getInstance(instanceId);
     if (!instance) {
@@ -290,7 +464,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     return this.connectBaileys(instanceId);
   }
 
-  private async connectBaileys(instanceId: string, retryCount = 0): Promise<{ qrCode?: string; pairingCode?: string }> {
+  private async connectBaileys(instanceId: string, retryCount = 0, isRestoring = false): Promise<{ qrCode?: string; pairingCode?: string }> {
     const instance = db.getInstance(instanceId);
     if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
 
@@ -312,6 +486,11 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       this.broadcast('instance.updated', { instanceId, status: 'connected' });
       return { qrCode: undefined, pairingCode: undefined };
     }
+
+    // Verifica se existem credenciais persistidas ANTES de decidir o fluxo
+    const sessionPath = path.join(this.sessionsDir, instanceId);
+    const credsPath = path.join(sessionPath, 'creds.json');
+    const hasPersistedCreds = fs.existsSync(credsPath);
 
     // Gera identificador único desta tentativa de conexão.
     const connectionAttemptId = `${instanceId}-${crypto.randomUUID()}`;
@@ -347,16 +526,24 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     try {
       // Limpa QR antigo e estado anterior ANTES de iniciar nova conexão.
       // Nunca reutiliza QR Code persistido de uma conexão anterior — o QR é temporário.
-      db.updateInstance(instanceId, {
-        status: 'connecting',
-        qrCode: undefined,
-        pairingCode: undefined,
-        failureReason: undefined
-      });
-      this.broadcast('instance.updated', { instanceId, status: 'connecting' });
-      db.addLog('info', 'baileys', `Iniciando nova conexão Baileys para "${instance.name}" (${instanceId})`);
+      if (!isRestoring) {
+        // Nova conexão solicitada pelo usuário: limpa QR antigo e inicia do zero
+        db.updateInstance(instanceId, {
+          status: 'connecting',
+          qrCode: undefined,
+          pairingCode: undefined,
+          failureReason: undefined
+        });
+        this.broadcast('instance.updated', { instanceId, status: 'connecting' });
+        db.addLog('info', 'baileys', `Iniciando nova conexão Baileys para "${instance.name}" (${instanceId})`);
+      } else if (!hasPersistedCreds) {
+        // Reconexão automática de instância em erro (sem credenciais salvas)
+        db.updateInstance(instanceId, { status: 'reconnecting' });
+        this.broadcast('instance.updated', { instanceId, status: 'reconnecting' });
+        db.addLog('info', 'baileys', `Tentativa de reconexão automática para "${instance.name}" (${instanceId})`);
+      }
+      // Se isRestoring && hasPersistedCreds: mantém status 'restoring' já definido
 
-      const sessionPath = path.join(this.sessionsDir, instanceId);
       if (!fs.existsSync(sessionPath)) {
         fs.mkdirSync(sessionPath, { recursive: true });
       }
@@ -369,6 +556,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         try {
           if (existingSession.reconnectTimeout) clearTimeout(existingSession.reconnectTimeout);
           if (existingSession.qrTimeout) clearTimeout(existingSession.qrTimeout);
+          if (existingSession.pingInterval) clearInterval(existingSession.pingInterval);
           if (existingSession.pendingCredsSave) await existingSession.pendingCredsSave;
           assertAttemptActive();
           // A technical socket replacement must never log the WhatsApp device out.
@@ -441,7 +629,12 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         isConnected: false,
         retryCount,
         lastActivity: new Date(),
-        connectionAttemptId
+        lastPongReceived: new Date(),
+        connectionHealthy: false,
+        consecutiveFailures: 0,
+        connectionAttemptId,
+        isReconnecting: false,
+        messageIdMap: new Map()
       };
 
       this.baileysSessions.set(instanceId, session);
@@ -506,6 +699,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrTimeout = undefined;
           session.isConnected = true;
           session.retryCount = 0;
+          session.connectionHealthy = true;
+          session.consecutiveFailures = 0;
+          session.lastPongReceived = new Date();
+          session.isReconnecting = false;
           this.reconnectAttempts.delete(instanceId);
 
           const connectedJid = socket.user?.id?.split(':')[0];
@@ -528,10 +725,15 @@ export class WhatsAppEngine implements IWhatsAppProvider {
           session.qrCode = undefined;
           session.phone = phone;
 
+          this.startPingInterval(instanceId);
+
           this.broadcast('instance.updated', { instanceId, status: 'connected', phone, jid: connectedJid });
           await this.dispatchWebhooks('instance.connected', { instanceId, phone, jid: connectedJid });
 
-          db.addLog('info', 'baileys', `Instância "${instance.name}" (${instanceId}) CONECTADA: ${connectedIdentity}`);
+          const logMsg = isRestoring && hasPersistedCreds
+            ? `Instância "${instance.name}" (${instanceId}) RESTAURADA e CONECTADA: ${connectedIdentity}`
+            : `Instância "${instance.name}" (${instanceId}) CONECTADA: ${connectedIdentity}`;
+          db.addLog('info', 'baileys', logMsg);
           console.log(`[Baileys:${instanceId}] Conexão estabelecida: ${connectedIdentity}`);
 
           // Resolve promise se ainda não resolvida (conexão sem QR, já autenticada via credenciais)
@@ -553,7 +755,9 @@ export class WhatsAppEngine implements IWhatsAppProvider {
             qrReject = undefined;
           }
           session.isConnected = false;
+          session.connectionHealthy = false;
 
+          if (session.pingInterval) clearInterval(session.pingInterval);
 
           const boomError = lastDisconnect?.error as import('@hapi/boom').Boom<any> | Error | undefined;
           const statusCode = boomError && 'output' in boomError ? boomError.output?.statusCode : undefined;
@@ -577,7 +781,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
             // Aguarda um curto período e inicia nova conexão (sem QR, credenciais já são válidas)
             setTimeout(() => {
-              this.connectBaileys(instanceId).catch(err => {
+              this.connectBaileys(instanceId, 0, false).catch(err => {
                 console.error(`[Baileys:${instanceId}] Falha no restart após restartRequired:`, err);
                 db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
                 this.broadcast('instance.updated', { instanceId, status: 'error' });
@@ -599,16 +803,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
               qrCode: undefined,
               pairingCode: undefined,
               phone: undefined,
-              uptimeSeconds: 0
+              failureReason: 'Sessão inválida ou logout remoto'
             });
-
-            // A logged-out/bad-session state invalidates the entire multi-file auth store.
-            if (session.pendingCredsSave) {
-              await session.pendingCredsSave.catch(err => console.warn('[Baileys] Falha ao aguardar persistência antes da limpeza:', err));
-            }
-            if (fs.existsSync(sessionPath)) {
-              fs.rmSync(sessionPath, { recursive: true, force: true });
-            }
+            // Remove credenciais persistidas
+            if (fs.existsSync(credsPath)) fs.unlinkSync(credsPath);
 
             this.broadcast('instance.updated', { instanceId, status: 'disconnected' });
             await this.dispatchWebhooks('instance.disconnected', { instanceId, reason: 'logged_out' });
@@ -624,36 +822,10 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         }
       });
 
-      socket.ev.on('creds.update', () => {
-        if (this.baileysSessions.get(instanceId) !== session) return;
-        // Serialize auth writes so rapid credential updates cannot race each other.
-        session.pendingCredsSave = (session.pendingCredsSave || Promise.resolve())
-          .then(() => saveCreds())
-          .catch(err => {
-            console.error(`[Baileys:${instanceId}] Failed to persist updated credentials:`, err);
-            attemptRetired = true;
-            const authPersistenceError = new Error('Baileys credentials could not be persisted');
-            if (qrResolve && qrReject) {
-              const reject = qrReject;
-              qrResolve = undefined;
-              qrReject = undefined;
-              reject(authPersistenceError);
-            }
-            this.baileysSessions.delete(instanceId);
-            session.isConnected = false;
-            session.socket.end(authPersistenceError);
-            try {
-              db.updateInstance(instanceId, { status: 'error', failureReason: 'Falha ao persistir credenciais da sessão' });
-              this.broadcast('instance.updated', { instanceId, status: 'error' });
-            } catch (stateError) {
-              console.error(`[Baileys:${instanceId}] Could not persist credential failure state:`, stateError);
-            }
-          });
-      });
+      socket.ev.on('creds.update', saveCreds);
 
       // Handle incoming messages
       socket.ev.on('messages.upsert', async (m: { type: string; messages: proto.IWebMessageInfo[] }) => {
-        if (this.baileysSessions.get(instanceId) !== session) return;
         if (m.type === 'notify') {
           for (const msg of m.messages) {
             await this.handleIncomingMessage(instanceId, msg, socket);
@@ -661,53 +833,82 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         }
       });
 
-      // Handle message receipts (delivery/read)
+      // Handle message receipts (delivery/read) - messages.update
       socket.ev.on('messages.update', async (updates: Array<{ key: proto.IMessageKey; update: Partial<proto.IWebMessageInfo> }>) => {
-        if (this.baileysSessions.get(instanceId) !== session) return;
-        for (const { key, update } of updates) {
-          if (!key.id || !key.fromMe || (update.status === undefined && !update.messageStubType)) continue;
+        const currentSession = this.baileysSessions.get(instanceId);
+        if (!currentSession) return;
 
-          // Baileys WebMessageInfo.Status: ERROR=0, PENDING=1,
-          // SERVER_ACK=2, DELIVERY_ACK=3, READ=4, PLAYED=5.
-          const numericStatus = typeof update.status === 'number' ? update.status : Number(update.status);
-          const statusByCode: Record<number, ChatMessage['status']> = {
-            0: 'failed',
-            1: 'pending',
-            2: 'sent',
-            3: 'delivered',
-            4: 'read',
-            5: 'read'
-          };
-          const statusByName: Record<string, ChatMessage['status']> = {
-            ERROR: 'failed',
-            PENDING: 'pending',
-            SERVER_ACK: 'sent',
-            DELIVERY_ACK: 'delivered',
-            READ: 'read',
-            PLAYED: 'read'
-          };
-          const status = statusByCode[numericStatus] || statusByName[String(update.status).toUpperCase()];
-          if (!status) continue;
-          try {
-            const saved = db.updateMessageStatusByProviderId(instanceId, key.id, status);
-            if (saved) {
-              this.broadcast('message.status', {
-                instanceId,
-                messageId: saved.id,
-                providerMessageId: key.id,
-                conversationId: saved.conversationId,
-                status
-              });
-            } else {
-              const pendingKey = `${instanceId}:${key.id}`;
-              this.pendingReceiptStatuses.set(pendingKey, status);
-              if (this.pendingReceiptStatuses.size > 500) {
-                const oldestKey = this.pendingReceiptStatuses.keys().next().value;
-                if (oldestKey) this.pendingReceiptStatuses.delete(oldestKey);
-              }
+        for (const { key, update } of updates) {
+          if (update.status && key.id) {
+            const statusStr = typeof update.status === 'string' ? update.status : String(update.status);
+
+            // Find local message ID using the mapping (primary) or database fallback
+            let localMessageId = await this.findLocalMessageId(instanceId, currentSession, key.id);
+
+            // Ensure localMessageId is a valid string
+            if (!localMessageId) {
+              console.warn(`[Baileys:${instanceId}] No local message found for Baileys ID: ${key.id}`);
+              continue;
             }
-          } catch (err) {
-            console.error(`[Baileys:${instanceId}] Failed to persist receipt for ${key.id}:`, err);
+
+            const mappedStatus = statusStr === 'ERROR' ? 'failed' : statusStr.toLowerCase();
+
+            this.broadcast('message.status', {
+              instanceId,
+              messageId: localMessageId,
+              status: mappedStatus
+            });
+
+            // Also update local message status in database
+            if (localMessageId) {
+              db.updateMessage(localMessageId, { status: mappedStatus as any });
+            }
+          }
+        }
+      });
+
+      // CRITICAL FIX: Handle message-receipt.update for proper receipt tracking
+      socket.ev.on('message-receipt.update', async (receipts: any[]) => {
+        const currentSession = this.baileysSessions.get(instanceId);
+        if (!currentSession) return;
+
+        for (const receiptItem of receipts) {
+          const key = receiptItem.key;
+          const receipt = receiptItem.receipt;
+          const receiptType = receipt?.type; // 'delivery' or 'read'
+          const receiptTimestamp = receipt?.timestamp;
+
+          if (!key || !receiptType || !key.id) continue;
+
+          console.log(`[Baileys:${instanceId}] Receipt received: ${receiptType} for message ${key.id} from ${key.remoteJid}`);
+
+          // Map Baileys receipt types to our statuses
+          let status: MessageStatus;
+          if (receiptType === 'delivery' || receiptType === 'delivered') {
+            status = 'delivered';
+          } else if (receiptType === 'read') {
+            status = 'read';
+          } else {
+            continue; // Unknown receipt type
+          }
+
+          // Find local message ID using the mapping (primary) or database fallback
+          let localMessageId = await this.findLocalMessageId(instanceId, currentSession, key.id);
+
+          if (!localMessageId) {
+            console.warn(`[Baileys:${instanceId}] No local message found for receipt Baileys ID: ${key.id}`);
+            continue;
+          }
+
+          this.broadcast('message.status', {
+            instanceId,
+            messageId: localMessageId,
+            status
+          });
+
+          // Update local message status in database
+          if (localMessageId) {
+            db.updateMessage(localMessageId, { status });
           }
         }
       });
@@ -727,32 +928,29 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         // Contacts updated
       });
 
-      // Timeout para o QR Code (30 segundos). Se o Baileys não emitir QR nesse período,
-      // a promise é resolvida sem QR e o frontend exibe erro.
-      const hasStoredCredentials = fs.existsSync(path.join(sessionPath, 'creds.json'));
-      const startupTimeoutMs = hasStoredCredentials ? 90000 : 30000;
-      session.qrTimeout = setTimeout(() => {
-        if (!qrResolve || this.baileysSessions.get(instanceId) !== session) return;
-        const timeoutError = new Error(
-          hasStoredCredentials
-            ? 'Timeout aguardando abertura da sessão WhatsApp restaurada'
-            : 'Timeout aguardando QR Code do WhatsApp'
-        );
-        console.error(`[Baileys:${instanceId}] Connection startup timeout after ${startupTimeoutMs}ms; retiring socket attempt ${connectionAttemptId}`);
-        // Retire ownership before ending the socket so its close event cannot
-        // schedule a reconnect for an attempt that has already timed out.
-        attemptRetired = true;
-        this.baileysSessions.delete(instanceId);
-        session.isConnected = false;
-        if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-        session.socket.end(timeoutError);
-        qrResolve = undefined;
-        db.updateInstance(instanceId, { status: 'error', failureReason: timeoutError.message });
-        this.broadcast('instance.updated', { instanceId, status: 'error' });
-        qrReject?.(timeoutError);
-        qrReject = undefined;
-      }, startupTimeoutMs);
-      session.qrTimeout.unref?.();
+      // Timeout para o QR Code (30 segundos).
+      // Se o Baileys não emitir QR nesse período, a promise é resolvida sem QR.
+      // IMPORTANTE: Se já temos credenciais válidas (hasPersistedCreds=true), o Baileys
+      // pode conectar diretamente SEM emitir QR. Nesse caso, não devemos falhar o timeout.
+      const qrTimeout = setTimeout(() => {
+        if (qrResolve) {
+          // Se temos credenciais persistidas e estamos restaurando, não falhar por timeout de QR
+          // O Baileys pode estar conectando silenciosamente com as credenciais existentes
+          if (hasPersistedCreds && isRestoring) {
+            console.log(`[Baileys:${instanceId}] QR timeout mas temos credenciais persistidas - aguardando conexão silenciosa...`);
+            // Não resolver a promise - deixar o connection.update 'open' resolver
+            return;
+          }
+
+          console.warn(`[Baileys:${instanceId}] Timeout aguardando QR Code (30s)`);
+          qrResolve!({ qrCode: undefined, pairingCode: undefined });
+          qrResolve = undefined;
+          db.updateInstance(instanceId, { status: 'error', failureReason: 'Timeout aguardando QR Code do WhatsApp' });
+          this.broadcast('instance.updated', { instanceId, status: 'error' });
+        }
+      }, 30000);
+      qrTimeout.unref?.();
+      session.qrTimeout = qrTimeout;
 
       // Aguarda o resultado: QR Code, conexão aberta, ou timeout
       const result = await qrPromise;
@@ -760,17 +958,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       return result;
     } catch (err: any) {
       console.error(`[Baileys] Erro ao conectar ${instanceId}:`, err);
-      if (!attemptRetired) {
-        const activeSession = this.baileysSessions.get(instanceId);
-        if (activeSession?.connectionAttemptId === connectionAttemptId) {
-          this.baileysSessions.delete(instanceId);
-          if (activeSession.qrTimeout) clearTimeout(activeSession.qrTimeout);
-          if (activeSession.reconnectTimeout) clearTimeout(activeSession.reconnectTimeout);
-          activeSession.socket.end(new Error('Baileys connection attempt failed'));
-        }
-        db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
-        this.broadcast('instance.updated', { instanceId, status: 'error' });
-      }
+      db.updateInstance(instanceId, { status: 'error', failureReason: err.message });
+      this.broadcast('instance.updated', { instanceId, status: 'error' });
       db.addLog('error', 'baileys', `Erro na conexão "${instanceId}": ${err.message}`);
       if (qrReject) {
         qrReject!(err);
@@ -778,13 +967,8 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       }
       throw err;
     } finally {
-      // An older attempt must not delete the promise belonging to a newer attempt.
-      if (this.connectingPromises.get(instanceId) === qrPromise) {
-        this.connectingPromises.delete(instanceId);
-      }
-      if (this.connectionCancels.get(instanceId) === cancelConnection) {
-        this.connectionCancels.delete(instanceId);
-      }
+      // Remove a promise em andamento para permitir novas tentativas posteriormente
+      this.connectingPromises.delete(instanceId);
     }
   }
 
@@ -796,39 +980,37 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       const instance = db.getInstance(instanceId);
       if (!instance) return;
 
-      const messageKey = msg.key as import('@whiskeysockets/baileys').WAMessageKey;
-      const identity = resolveIncomingIdentity(msg.key.remoteJid!, messageKey.remoteJidAlt);
-      const fromJid = identity.whatsappJid;
-      // Group chats need their own group-conversation model; do not misclassify
-      // the group JID as a person's phone number.
-      if (identity.isGroup) {
-        db.addLog('warn', 'baileys', `Mensagem de grupo ignorada até existir suporte a conversas de grupo: ${fromJid}`);
-        return;
-      }
-      const alternateJid = identity.alternateJid;
-      const cleanPhone = identity.phone;
+      const fromJid = msg.key.remoteJid!;
 
-      // Preserve the actual JID for replies. PN and LID are distinct identities;
-      // remoteJidAlt is only used as a phone display/lookup hint when supplied.
-      let contact = db.getContacts().find(c =>
-        c.whatsappJid === fromJid ||
-        (alternateJid && c.whatsappJid === alternateJid) ||
-        c.phone === cleanPhone
-      );
+      // CRITICAL FIX: Handle @lid identifiers properly
+      // @lid is a Linked Identity used by WhatsApp for privacy - don't convert directly to phone
+      let fromPhone: string;
+      let isLid = false;
+
+      if (fromJid.includes('@lid')) {
+        // This is a LID (Linked Identity) - preserve it for proper routing
+        isLid = true;
+        fromPhone = fromJid.split('@')[0]; // Keep the LID as identifier
+        console.log(`[Baileys:${instanceId}] Received message from LID: ${fromPhone}`);
+      } else {
+        // Normal phone number JID
+        fromPhone = jidNormalizedUser(fromJid).split('@')[0];
+      }
+      const cleanPhone = fromPhone.replace(/\D/g, '');
+
+      // Get or create contact
+      let contact = db.getContacts().find(c => c.phone === cleanPhone);
       const isNewContact = !contact;
 
       if (!contact) {
-        const pushName = msg.pushName || (cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Contato ${cleanPhone.slice(-4)}`);
+        // Try to get push name from message
+        const pushName = msg.pushName || `Contato ${cleanPhone.slice(-4)}`;
         contact = db.createContact({
           name: pushName,
           phone: cleanPhone,
-          whatsappJid: fromJid,
           source: 'WhatsApp Inbound'
         });
         await this.dispatchWebhooks('contact.created', { contact });
-      } else if (contact.whatsappJid !== fromJid) {
-        // Prefer the exact JID from the latest inbound message for the reply path.
-        contact = db.updateContact(contact.id, { whatsappJid: fromJid }) || contact;
       }
 
       // Get or create conversation
@@ -880,8 +1062,7 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         instanceId,
         contact,
         conversation,
-        userMessage: messageContent,
-        isNewContact
+        userMessage: messageContent
       });
     } catch (err) {
       console.error('[Baileys] Erro ao processar mensagem:', err);
@@ -947,21 +1128,13 @@ export class WhatsAppEngine implements IWhatsAppProvider {
         ...msg
       } as import('@whiskeysockets/baileys').WAMessage;
 
-      const mediaMessage = m.imageMessage || m.videoMessage || m.audioMessage || m.documentMessage || m.stickerMessage;
-      const maxMediaBytes = 25 * 1024 * 1024;
-      const reportedLength = mediaMessage?.fileLength ? Number(mediaMessage.fileLength) : 0;
-      if (reportedLength > maxMediaBytes) throw new Error('Mídia recebida excede o limite de 25 MB');
-
       const buffer = await downloadMediaMessage(waMsg, 'buffer', {}, { reuploadRequest: async () => waMsg, logger: { level: 'silent', child: () => ({}) } as any });
-      if (buffer.length > maxMediaBytes) throw new Error('Mídia recebida excede o limite de 25 MB');
       const base64 = buffer.toString('base64');
-      const rawMimeType = (mediaMessage as any)?.mimetype ||
-        (mediaType === 'image' ? 'image/jpeg' : mediaType === 'video' ? 'video/mp4' : mediaType === 'audio' ? 'audio/ogg' : 'application/octet-stream');
-      const mimeType = String(rawMimeType).split(';')[0].trim();
+      const mimeType = mediaType === 'image' ? 'image/jpeg' : mediaType === 'video' ? 'video/mp4' : mediaType === 'audio' ? 'audio/ogg' : 'application/octet-stream';
 
       return {
         url: `data:${mimeType};base64,${base64}`,
-        fileName: m.documentMessage?.fileName || (m.imageMessage ? 'image.jpg' : m.videoMessage ? 'video.mp4' : m.audioMessage ? 'audio.ogg' : 'file'),
+        fileName: m.documentMessage?.fileName || m.imageMessage ? 'image.jpg' : m.videoMessage ? 'video.mp4' : m.audioMessage ? 'audio.ogg' : 'file',
         fileSize: buffer.length.toString()
       };
     } catch (err) {
@@ -987,43 +1160,44 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     throw new Error('Aguardando leitura do QR Code. Escaneie no WhatsApp > Aparelhos conectados > Conectar aparelho.');
   }
 
-  async disconnect(instanceId: string): Promise<void> {
+  /**
+   * Desconecta uma instância.
+   * @param instanceId ID da instância
+   * @param deleteCreds Se true, apaga credenciais (despareamento explícito do usuário).
+   *                    Se false (padrão), mantém credenciais para permitir reconexão automática.
+   */
+  async disconnect(instanceId: string, deleteCreds = false): Promise<void> {
     const instance = db.getInstance(instanceId);
     if (!instance) return;
 
     // Close Baileys socket
-    const pendingReconnect = this.reconnectTimers.get(instanceId);
-    if (pendingReconnect) clearTimeout(pendingReconnect);
-    this.reconnectTimers.delete(instanceId);
-    this.reconnectAttempts.delete(instanceId);
     const session = this.baileysSessions.get(instanceId);
-    const pendingConnection = this.connectingPromises.get(instanceId);
-    this.connectionCancels.get(instanceId)?.(new Error('Connection explicitly disconnected'));
-    this.connectionCancels.delete(instanceId);
-    this.connectingPromises.delete(instanceId);
-    // Wait for an in-flight auth-state load to observe cancellation before deleting files.
-    if (pendingConnection) await pendingConnection.catch(() => undefined);
     if (session) {
-      // Remove ownership before logout; the resulting close event is intentional
-      // and must not start the automatic reconnection loop.
-      this.baileysSessions.delete(instanceId);
+      // Clear ping interval and reconnect timeout
+      if (session.pingInterval) clearInterval(session.pingInterval);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-      if (session.qrTimeout) clearTimeout(session.qrTimeout);
-      if (session.pendingCredsSave) {
-        await session.pendingCredsSave.catch(err => console.warn('[Baileys] Falha ao aguardar persistência antes do logout:', err));
-      }
 
       try {
-        await session.socket.logout();
+        if (deleteCreds) {
+          // APENAS no despareamento explícito: faz logout (invalida credenciais no servidor WhatsApp)
+          await session.socket.logout();
+        } else {
+          // Reinicialização/reconexão: fecha socket SEM logout (preserva credenciais locais)
+          await session.socket.end(undefined).catch(() => {});
+        }
       } catch (err) {
-        console.warn('[Baileys] Erro ao fazer logout:', err);
+        console.warn('[Baileys] Erro ao fechar socket:', err);
       }
+      this.baileysSessions.delete(instanceId);
     }
 
-    // Clear the complete multi-file auth state, not only creds.json.
-    const sessionPath = path.join(this.sessionsDir, instanceId);
-    if (fs.existsSync(sessionPath)) {
-      fs.rmSync(sessionPath, { recursive: true, force: true });
+    // Se for despareamento explícito, limpa TODO o diretório de sessão (creds + chaves)
+    if (deleteCreds) {
+      const sessionPath = path.join(this.sessionsDir, instanceId);
+      if (fs.existsSync(sessionPath)) {
+        fs.rmSync(sessionPath, { recursive: true, force: true });
+        console.log(`[Baileys:${instanceId}] Diretório de sessão removido completamente (despareamento explícito)`);
+      }
     }
 
     db.updateInstance(instanceId, {
@@ -1033,37 +1207,35 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       uptimeSeconds: 0
     });
 
-    db.addLog('info', 'baileys', `Instância "${instanceId}" desconectada`);
+    const logMsg = deleteCreds
+      ? `Instância "${instanceId}" despareada (credenciais removidas)`
+      : `Instância "${instanceId}" desconectada (credenciais preservadas)`;
+    db.addLog('info', 'baileys', logMsg);
     this.broadcast('instance.updated', { instanceId, status: 'disconnected' });
-    await this.dispatchWebhooks('instance.disconnected', { instanceId });
+    await this.dispatchWebhooks('instance.disconnected', { instanceId, reason: deleteCreds ? 'unpaired' : 'disconnected' });
+  }
+
+  /**
+   * Despareamento explícito - remove credenciais e exige novo QR Code.
+   * Use quando o usuário clicar em "Desconectar" na UI querendo desparear.
+   */
+  async unpair(instanceId: string): Promise<void> {
+    await this.disconnect(instanceId, true);
   }
 
   async restart(instanceId: string): Promise<void> {
-    const pendingReconnect = this.reconnectTimers.get(instanceId);
-    if (pendingReconnect) clearTimeout(pendingReconnect);
-    this.reconnectTimers.delete(instanceId);
-    this.reconnectAttempts.delete(instanceId);
+    db.addLog('info', 'baileys', `Reiniciando socket da instância "${instanceId}" (preservando credenciais)...`);
+    // NÃO chama disconnect() que apaga credenciais!
+    // Apenas fecha o socket atual e reconecta usando as mesmas credenciais.
     const session = this.baileysSessions.get(instanceId);
-    if (!db.getInstance(instanceId)) throw new Error('Instância não encontrada');
-
-    db.addLog('info', 'baileys', `Reiniciando transporte da instância "${instanceId}" sem desparear...`);
-    const pendingConnection = this.connectingPromises.get(instanceId);
-    this.connectionCancels.get(instanceId)?.(new Error('Connection transport restart requested'));
-    this.connectionCancels.delete(instanceId);
-    this.connectingPromises.delete(instanceId);
-    // Do not start a replacement socket while the previous auth-state load is still running.
-    if (pendingConnection) await pendingConnection.catch(() => undefined);
     if (session) {
-      // A restart is a transport operation, not a user logout. Preserve creds.json.
-      this.baileysSessions.delete(instanceId);
+      if (session.pingInterval) clearInterval(session.pingInterval);
       if (session.reconnectTimeout) clearTimeout(session.reconnectTimeout);
-      if (session.qrTimeout) clearTimeout(session.qrTimeout);
-      if (session.pendingCredsSave) await session.pendingCredsSave;
-      session.isConnected = false;
-      session.socket.end(new Error('Baileys transport restart requested'));
+      try {
+        await session.socket.end(undefined).catch(() => {});
+      } catch {}
+      this.baileysSessions.delete(instanceId);
     }
-    db.updateInstance(instanceId, { status: 'reconnecting', qrCode: undefined, pairingCode: undefined });
-    this.broadcast('instance.updated', { instanceId, status: 'reconnecting' });
     await new Promise(r => setTimeout(r, 1000));
     await this.connect(instanceId);
   }
@@ -1078,34 +1250,23 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     mediaUrl?: string,
     fileName?: string
   ): Promise<ChatMessage> {
-    const instance = db.getInstance(instanceId);
-    if (!instance) throw new Error(`Instância ${instanceId} não encontrada`);
-    if (instance.provider !== 'baileys') throw new Error('Provedor da instância não suportado');
-    const activeSession = this.baileysSessions.get(instanceId);
-    if (!this.isSessionReady(activeSession)) throw new Error('Instância Baileys não conectada ou socket não está aberto');
-
-    const recipient = normalizeContactAddress(toPhone);
-    const cleanPhone = recipient.phone;
-    let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
+    const cleanPhone = toPhone.replace(/\D/g, '');
+    let contact = db.getContacts().find(c => c.phone === cleanPhone);
 
     if (!contact) {
       contact = db.createContact({
-        name: cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Lead ${cleanPhone.slice(-4)}`,
+        name: `Lead ${cleanPhone.slice(-4)}`,
         phone: cleanPhone,
-        whatsappJid: recipient.jid,
         source: 'WhatsApp Outbound'
       });
-    } else if (!contact.whatsappJid) {
-      contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
     }
 
+    const instance = db.getInstance(instanceId);
     const rawConversation = db.createOrGetConversation(instanceId, contact);
     const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
-    // Envio via Baileys (único provedor)
-    const sentMessage = await this.sendBaileysMessage(instanceId, recipient.jid, content, type, mediaUrl, fileName);
-
-    const message = this.applyPendingReceipt(db.addMessage({
+    // Create message with pending status first
+    const message = db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: true,
@@ -1114,64 +1275,64 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       content,
       mediaUrl,
       fileName,
-      status: 'sent',
-      providerMessageId: sentMessage.key.id!,
-      providerJid: sentMessage.key.remoteJid || recipient.jid
-    }));
+      status: 'pending'
+    });
 
-    db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}]`);
-    this.broadcast('message.created', { message, conversationId: conversation.id });
+    // Envio via Baileys (único provedor) - returns the actual message ID from Baileys
+    let baileysMessageId: string | undefined;
+    if (instance?.provider === 'baileys') {
+      try {
+        baileysMessageId = await this.sendBaileysMessage(instanceId, cleanPhone, content, type, mediaUrl, fileName);
+      } catch (err: any) {
+        // Update message status to failed
+        db.updateMessage(message.id, { status: 'failed' });
+        this.broadcast('message.status', { instanceId, messageId: message.id, status: 'failed' });
+        throw err;
+      }
+    }
 
-    // Delivery/read are emitted only when WhatsApp reports real receipt updates.
+    // If we got a real Baileys message ID, update the message with provider info and set status to 'sent'
+    if (baileysMessageId) {
+      const jid = `${cleanPhone}@s.whatsapp.net`;
 
+      // Update in-memory mapping for immediate receipt tracking
+      const session = this.baileysSessions.get(instanceId);
+      if (session) {
+        session.messageIdMap.set(message.id, baileysMessageId);
+        console.log(`[Baileys:${instanceId}] Mapped local message ${message.id} to Baileys ID ${baileysMessageId}`);
+      }
+
+      // CRITICAL: Persist providerMessageId and providerJid to database
+      // This ensures receipt matching works even after server restart
+      db.updateMessage(message.id, {
+        providerMessageId: baileysMessageId,
+        providerJid: jid,
+        status: 'sent' // Explicit 'sent' status when Baileys accepts the message
+      });
+
+      // Broadcast status update to UI
+      this.broadcast('message.status', { instanceId, messageId: message.id, status: 'sent' });
+
+      db.addLog('info', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}] (Baileys ID: ${baileysMessageId})`);
+    } else {
+      db.addLog('warn', 'baileys', `Msg enviada para ${cleanPhone} via ${instanceId} [${type.toUpperCase()}] - SEM ID DO BAILEYS`);
+    }
+
+    this.broadcast('message.created', { message: { ...message, providerMessageId: baileysMessageId, providerJid: `${cleanPhone}@s.whatsapp.net`, status: baileysMessageId ? 'sent' : 'pending' }, conversationId: conversation.id });
+
+    // Dispatch webhook with updated message info
     await this.dispatchWebhooks('message.sent', {
       instanceId,
       to: cleanPhone,
       messageId: message.id,
+      providerMessageId: baileysMessageId,
+      providerJid: `${cleanPhone}@s.whatsapp.net`,
       content,
-      type
+      type,
+      status: baileysMessageId ? 'sent' : 'pending'
     });
 
-    return message;
-  }
-
-  private async loadOutboundMedia(mediaUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
-    const maxMediaBytes = 25 * 1024 * 1024;
-    let buffer: Buffer;
-    let mimeType = 'application/octet-stream';
-
-    if (mediaUrl.startsWith('data:')) {
-      const comma = mediaUrl.indexOf(',');
-      if (comma < 0) throw new Error('Data URL de mídia inválida');
-      const metadata = mediaUrl.slice(0, comma);
-      const base64Data = mediaUrl.slice(comma + 1);
-      if (!/^data:[^;,]+;base64$/i.test(metadata) || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64Data)) {
-        throw new Error('Formato de mídia base64 inválido');
-      }
-      if (Math.ceil(base64Data.length * 3 / 4) > maxMediaBytes) {
-        throw new Error('Arquivo excede o limite de 25 MB');
-      }
-      mimeType = metadata.slice(5, metadata.indexOf(';'));
-      buffer = Buffer.from(base64Data, 'base64');
-    } else {
-      const target = await validatePublicHttpUrl(mediaUrl);
-      const response = await fetch(target, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(15000)
-      });
-      if (!response.ok) throw new Error(`Falha ao buscar mídia: HTTP ${response.status}`);
-      const declaredLength = Number(response.headers.get('content-length') || 0);
-      if (declaredLength > maxMediaBytes) throw new Error('Arquivo excede o limite de 25 MB');
-      mimeType = response.headers.get('content-type')?.split(';')[0] || mimeType;
-      const arrayBuffer = await response.arrayBuffer();
-      if (arrayBuffer.byteLength > maxMediaBytes) throw new Error('Arquivo excede o limite de 25 MB');
-      buffer = Buffer.from(arrayBuffer);
-    }
-
-    if (buffer.length === 0 || buffer.length > maxMediaBytes) {
-      throw new Error('Arquivo de mídia vazio ou acima do limite de 25 MB');
-    }
-    return { buffer, mimeType };
+    return db.getMessages(conversation.id).find(m => m.id === message.id) || message;
   }
 
   private async sendBaileysMessage(
@@ -1181,34 +1342,29 @@ export class WhatsAppEngine implements IWhatsAppProvider {
     type: MessageType,
     mediaUrl?: string,
     fileName?: string
-  ) {
+  ): Promise<string | undefined> {
     const session = this.baileysSessions.get(instanceId);
-    if (!session || !this.isSessionReady(session)) {
-      throw new Error('Instância Baileys não conectada ou socket não está aberto');
+    if (!session || !session.isConnected || !session.socket) {
+      throw new Error('Instância Baileys não conectada');
     }
 
-    const jid = normalizeContactAddress(toPhone).jid;
-    let sentMessage: WAMessage | undefined;
-    const assertCurrentSession = () => {
-      if (this.baileysSessions.get(instanceId) !== session || !this.isSessionReady(session)) {
-        throw new Error('A conexão WhatsApp foi interrompida antes do envio');
-      }
-    };
+    const jid = `${toPhone}@s.whatsapp.net`;
 
     try {
-      assertCurrentSession();
+      let result: any;
+
       switch (type) {
         case 'text':
-          sentMessage = await session.socket.sendMessage(jid, { text: content }, { quoted: undefined });
+          result = await session.socket.sendMessage(jid, { text: content }, { quoted: undefined });
           break;
 
         case 'image':
           if (mediaUrl) {
-            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
-            assertCurrentSession();
-            sentMessage = await session.socket.sendMessage(jid, {
+            const buffer = mediaUrl.startsWith('data:')
+              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
+              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            result = await session.socket.sendMessage(jid, {
               image: buffer,
-              mimetype: mimeType,
               caption: content || '',
               fileName: fileName || 'image.jpg'
             });
@@ -1217,25 +1373,25 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         case 'video':
           if (mediaUrl) {
-            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
-            assertCurrentSession();
-            sentMessage = await session.socket.sendMessage(jid, {
+            const buffer = mediaUrl.startsWith('data:')
+              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
+              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            result = await session.socket.sendMessage(jid, {
               video: buffer,
-              mimetype: mimeType,
               caption: content || '',
-              fileName: fileName || 'video.mp4',
-              gifPlayback: false
+              fileName: fileName || 'video.mp4'
             });
           }
           break;
 
         case 'audio':
           if (mediaUrl) {
-            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
-            assertCurrentSession();
-            sentMessage = await session.socket.sendMessage(jid, {
+            const buffer = mediaUrl.startsWith('data:')
+              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
+              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            result = await session.socket.sendMessage(jid, {
               audio: buffer,
-              mimetype: mimeType === 'application/octet-stream' ? 'audio/ogg; codecs=opus' : mimeType,
+              mimetype: 'audio/ogg; codecs=opus',
               fileName: fileName || 'audio.ogg'
             });
           }
@@ -1243,224 +1399,453 @@ export class WhatsAppEngine implements IWhatsAppProvider {
 
         case 'document':
           if (mediaUrl) {
-            const { buffer, mimeType } = await this.loadOutboundMedia(mediaUrl);
-            assertCurrentSession();
-            sentMessage = await session.socket.sendMessage(jid, {
+            const buffer = mediaUrl.startsWith('data:')
+              ? Buffer.from(mediaUrl.split(',')[1], 'base64')
+              : Buffer.from(await (await fetch(mediaUrl)).arrayBuffer());
+            result = await session.socket.sendMessage(jid, {
               document: buffer,
-              fileName: fileName || 'document',
-              mimetype: mimeType,
-              caption: content || ''
+              mimetype: 'application/pdf',
+              fileName: fileName || 'document.pdf'
             });
           }
           break;
 
         case 'location':
-          // content should be "lat,lon"
-          const [lat, lon] = content.split(',').map(Number);
-          if (!isNaN(lat) && !isNaN(lon)) {
-            sentMessage = await session.socket.sendMessage(jid, {
-              location: { degreesLatitude: lat, degreesLongitude: lon, name: fileName }
+          // content should be "lat,lng"
+          const [lat, lng] = content.split(',').map(Number);
+          if (!isNaN(lat) && !isNaN(lng)) {
+            result = await session.socket.sendMessage(jid, {
+              location: { degreesLatitude: lat, degreesLongitude: lng }
             });
           }
           break;
 
         default:
-          sentMessage = await session.socket.sendMessage(jid, { text: content });
+          throw new Error(`Tipo de mensagem não suportado: ${type}`);
       }
 
-      if (!sentMessage?.key?.id) {
-        throw new Error('Baileys não retornou a chave da mensagem enviada');
+      if (!result?.key?.id) {
+        throw new Error('Baileys não retornou ID da mensagem');
       }
-      db.addLog('info', 'baileys', `Mensagem ${type} enviada via Baileys para ${jid}`);
-      return sentMessage;
+
+      return result.key.id;
     } catch (err: any) {
-      db.addLog('error', 'baileys', `Falha ao enviar via Baileys: ${err.message}`);
-      throw err;
+      console.error(`[Baileys:${instanceId}] Erro ao enviar mensagem:`, err);
+      throw new Error(`Falha ao enviar via Baileys: ${err.message}`);
     }
   }
 
   async sendProduct(instanceId: string, toPhone: string, productId: string): Promise<ChatMessage> {
-    const product = db.getProduct(productId);
-    if (!product) throw new Error('Produto não encontrado no catálogo');
-    const instance = db.getInstance(instanceId);
-    if (!instance || instance.provider !== 'baileys') throw new Error('Instância Baileys não encontrada');
-    if (!this.isSessionReady(this.baileysSessions.get(instanceId))) throw new Error('Instância Baileys não conectada ou socket não está aberto');
+    const cleanPhone = toPhone.replace(/\D/g, '');
+    const product = db.getProducts().find(p => p.id === productId);
+    if (!product) throw new Error('Produto não encontrado');
 
-    const recipient = normalizeContactAddress(toPhone);
-    const cleanPhone = recipient.phone;
-    let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
-    if (!contact) {
-      contact = db.createContact({
-        name: cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Lead ${cleanPhone.slice(-4)}`,
-        phone: cleanPhone,
-        whatsappJid: recipient.jid,
-        source: 'Catalog Inquiry'
-      });
-    } else if (contact.whatsappJid !== recipient.jid) {
-      contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
+    const contact = db.getContacts().find(c => c.phone === cleanPhone) ||
+      db.createContact({ name: `Lead ${cleanPhone.slice(-4)}`, phone: cleanPhone, source: 'WhatsApp Outbound' });
+
+    const instance = db.getInstance(instanceId);
+    const rawConversation = db.createOrGetConversation(instanceId, contact);
+    const conversation = db.getConversation(rawConversation.id) || rawConversation;
+
+    let baileysMessageId: string | undefined;
+    let baileysJid: string | undefined;
+    if (instance?.provider === 'baileys') {
+      const session = this.baileysSessions.get(instanceId);
+      if (!session || !session.isConnected || !session.socket) {
+        throw new Error('Instância Baileys não conectada');
+      }
+
+      const jid = `${cleanPhone}@s.whatsapp.net`;
+      baileysJid = jid;
+      // Use catalog/product message format for Baileys
+      const productMessage: AnyMessageContent = {
+        product: {
+          productId: product.id,
+          productImage: { url: product.imageUrl || 'https://via.placeholder.com/150' }
+        }
+      };
+      const result = await session.socket.sendMessage(jid, productMessage);
+      if (result?.key?.id) baileysMessageId = result.key.id;
     }
 
-    const conversation = db.createOrGetConversation(instanceId, contact);
-
-    // Baileys envia o produto como imagem com legenda + texto descritivo
-    const productText = `*${product.title}*\n${product.description}\n\n💰 *R$ ${product.price.toFixed(2)}*\n📦 SKU: ${product.sku}`;
-
-    const sentMessage = product.imageUrl
-      ? await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'image', product.imageUrl, `${product.sku}.jpg`)
-      : await this.sendBaileysMessage(instanceId, recipient.jid, productText, 'text');
-
-    const message = this.applyPendingReceipt(db.addMessage({
+    // Create message with pending status first
+    const message = db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: true,
       senderPhone: 'me',
       type: 'product',
-      content: `Produto: ${product.title} (R$ ${product.price.toFixed(2)})`,
-      status: 'sent',
-      providerMessageId: sentMessage.key.id!,
-      providerJid: sentMessage.key.remoteJid || recipient.jid,
-      productData: {
-        productId: product.id,
-        title: product.title,
-        price: product.price,
-        currency: product.currency,
-        imageUrl: product.imageUrl,
-        description: product.description
-      }
-    }));
+      content: product.title,
+      mediaUrl: product.imageUrl,
+      fileName: product.title,
+      status: 'pending'
+    });
 
-    db.addLog('info', 'baileys', `Produto "${product.title}" enviado para ${cleanPhone}`);
+    // If Baileys send succeeded, update with provider info and set status to 'sent'
+    if (baileysMessageId && baileysJid) {
+      const updated = db.updateMessage(message.id, {
+        providerMessageId: baileysMessageId,
+        providerJid: baileysJid,
+        status: 'sent'
+      });
+      if (updated) {
+        // Also update in-memory mapping for immediate receipt matching
+        const session = this.baileysSessions.get(instanceId);
+        if (session) {
+          session.messageIdMap.set(message.id, baileysMessageId);
+        }
+        // Broadcast updated message
+        this.broadcast('message.updated', { message: updated, conversationId: conversation.id });
+        return updated;
+      }
+    }
+
+    // If Baileys failed or not available, still broadcast the created message
     this.broadcast('message.created', { message, conversationId: conversation.id });
     return message;
   }
 
   async sendInteractive(instanceId: string, toPhone: string, interactiveData: ChatMessage['interactiveData']): Promise<ChatMessage> {
-    if (!interactiveData) throw new Error('Dados interativos inválidos');
+    const cleanPhone = toPhone.replace(/\D/g, '');
+    const contact = db.getContacts().find(c => c.phone === cleanPhone) ||
+      db.createContact({ name: `Lead ${cleanPhone.slice(-4)}`, phone: cleanPhone, source: 'WhatsApp Outbound' });
+
     const instance = db.getInstance(instanceId);
-    if (!instance || instance.provider !== 'baileys') throw new Error('Instância Baileys não encontrada');
-    if (!this.isSessionReady(this.baileysSessions.get(instanceId))) throw new Error('Instância Baileys não conectada ou socket não está aberto');
+    const rawConversation = db.createOrGetConversation(instanceId, contact);
+    const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
-    const recipient = normalizeContactAddress(toPhone);
-    const cleanPhone = recipient.phone;
-    let contact = db.getContacts().find(c => c.phone === cleanPhone || c.whatsappJid === recipient.jid);
-    if (!contact) {
-      contact = db.createContact({
-        name: cleanPhone.startsWith('LID:') ? 'Contato WhatsApp' : `Lead ${cleanPhone.slice(-4)}`,
-        phone: cleanPhone,
-        whatsappJid: recipient.jid,
-        source: 'Interactive Message'
-      });
-    } else if (contact.whatsappJid !== recipient.jid) {
-      contact = db.updateContact(contact.id, { whatsappJid: recipient.jid }) || contact;
+    let baileysMessageId: string | undefined;
+    let baileysJid: string | undefined;
+    if (instance?.provider === 'baileys') {
+      const session = this.baileysSessions.get(instanceId);
+      if (!session || !session.isConnected || !session.socket) {
+        throw new Error('Instância Baileys não conectada');
+      }
+
+      const jid = `${cleanPhone}@s.whatsapp.net`;
+      baileysJid = jid;
+      const buttons = interactiveData?.buttons?.map((b: InteractiveButton) => ({
+        buttonId: b.id,
+        buttonText: { displayText: b.title },
+        type: 1 as const
+      })) || [];
+
+      const sections = interactiveData?.sections?.map((s: InteractiveListSection) => ({
+        title: s.title,
+        rows: s.rows.map(r => ({
+          rowId: r.id,
+          title: r.title,
+          description: r.description
+        }))
+      })) || [];
+
+      let result: any;
+      const idata = interactiveData;
+      // Type guard to handle different interactive message types
+      if (idata && idata.type === 'list' && sections.length > 0) {
+        // List message format for Baileys
+        const listData = idata as { type: 'list'; header?: string; footer?: string; body?: string; buttonText?: string; sections: InteractiveListSection[] };
+        result = await session.socket.sendMessage(jid, {
+          text: listData.header || '',
+          footer: listData.footer || '',
+          title: listData.body || '',
+          buttonText: listData.buttonText || 'Ver opções',
+          sections
+        } as any);
+      } else if (buttons.length > 0) {
+        // Buttons message format for Baileys
+        const buttonData = idata as { type: 'buttons'; header?: string; footer?: string; body?: string; buttons: InteractiveButton[] };
+        result = await session.socket.sendMessage(jid, {
+          text: buttonData.body || '',
+          footer: buttonData.footer || '',
+          header: buttonData.header ? { type: 1, text: buttonData.header } : undefined,
+          buttons
+        } as any);
+      }
+      if (result?.key?.id) baileysMessageId = result.key.id;
     }
 
-    const conversation = db.createOrGetConversation(instanceId, contact);
+    // Extract content for storage - handle both list and buttons types
+    const getContent = (data: ChatMessage['interactiveData']): string => {
+      if (!data) return 'Mensagem interativa';
+      // Use type predicate to narrow the union
+      const d = data as { type: string; body?: string; header?: string };
+      return d.body || d.header || 'Mensagem interativa';
+    };
 
-    // Build interactive message for Baileys
-    let messageContent = interactiveData.header || 'Opções:';
-    const buttons: Array<{ buttonId: string; buttonText: { displayText: string }; type: number }> = [];
-    const sections: Array<{ title: string; rows: Array<{ rowId: string; title: string; description?: string }> }> = [];
-
-    if (interactiveData.type === 'buttons' && interactiveData.buttons) {
-      interactiveData.buttons.forEach((btn, i) => {
-        buttons.push({
-          buttonId: btn.id,
-          buttonText: { displayText: btn.title },
-          type: 1
-        });
-        messageContent += `\n${i + 1}. ${btn.title}`;
-      });
-    } else if (interactiveData.type === 'list' && interactiveData.sections) {
-      interactiveData.sections.forEach(sec => {
-        sections.push({
-          title: sec.title,
-          rows: sec.rows.map(r => ({ rowId: r.id, title: r.title, description: r.description || '' }))
-        });
-      });
-      messageContent += '\n' + sections.flatMap(s => s.rows.map(r => `• ${r.title}`)).join('\n');
-    }
-
-    const session = this.baileysSessions.get(instanceId);
-    if (!session || !this.isSessionReady(session)) {
-      throw new Error('Instância Baileys não conectada ou socket não está aberto');
-    }
-    const jid = recipient.jid;
-    let sentMessage: WAMessage | undefined;
-    if (buttons.length > 0) {
-      sentMessage = await session.socket.sendMessage(jid, {
-        text: messageContent,
-        footer: interactiveData.footer,
-        buttons: buttons
-      } as any);
-    } else if (sections.length > 0) {
-      sentMessage = await session.socket.sendMessage(jid, {
-        text: messageContent,
-        footer: interactiveData.footer,
-        listMessage: { sections, buttonText: 'Ver opções', title: interactiveData.header || 'Menu' }
-      } as any);
-    } else {
-      throw new Error('Mensagem interativa sem botões ou opções válidas');
-    }
-    if (!sentMessage?.key?.id) {
-      throw new Error('Baileys não retornou a chave da mensagem interativa');
-    }
-
-    const message = this.applyPendingReceipt(db.addMessage({
+    // Create message with pending status first
+    const message = db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: true,
       senderPhone: 'me',
       type: 'interactive',
-      content: messageContent,
-      status: 'sent',
-      providerMessageId: sentMessage.key.id!,
-      providerJid: sentMessage.key.remoteJid || recipient.jid,
-      interactiveData
-    }));
+      content: getContent(interactiveData),
+      interactiveData,
+      status: 'pending'
+    });
 
-    db.addLog('info', 'baileys', `Interativo (${interactiveData.type}) enviado para ${cleanPhone}`);
+    // If Baileys send succeeded, update with provider info and set status to 'sent'
+    if (baileysMessageId && baileysJid) {
+      const updated = db.updateMessage(message.id, {
+        providerMessageId: baileysMessageId,
+        providerJid: baileysJid,
+        status: 'sent'
+      });
+      if (updated) {
+        // Also update in-memory mapping for immediate receipt matching
+        const session = this.baileysSessions.get(instanceId);
+        if (session) {
+          session.messageIdMap.set(message.id, baileysMessageId);
+        }
+        // Broadcast updated message
+        this.broadcast('message.updated', { message: updated, conversationId: conversation.id });
+        return updated;
+      }
+    }
+
+    // If Baileys failed or not available, still broadcast the created message
     this.broadcast('message.created', { message, conversationId: conversation.id });
     return message;
   }
 
-  async receiveIncomingMessage(
+  // ========== AUTOMATIONS ==========
+
+  private async processAutomations(ctx: {
+    instanceId: string;
+    contact: Contact;
+    conversation: Conversation;
+    message: ChatMessage;
+    isNewContact: boolean;
+  }) {
+    const automations = db.getAutomations().filter(a => a.isActive);
+    for (const rule of automations) {
+      try {
+        let shouldTrigger = false;
+
+        if (rule.trigger === 'contact_created' && ctx.isNewContact) shouldTrigger = true;
+        if (rule.trigger === 'keyword_matched' && rule.triggerConfig?.keyword) {
+          const keyword = rule.triggerConfig.keyword.toLowerCase();
+          if (ctx.message.content.toLowerCase().includes(keyword)) shouldTrigger = true;
+        }
+        if (rule.trigger === 'message_received') shouldTrigger = true;
+        // 'stage_changed' is handled elsewhere when leads are moved
+
+        if (shouldTrigger) {
+          db.addLog('info', 'automation', `Executando automação "${rule.title}" (${rule.id})`);
+          for (const action of rule.actions) {
+            await this.executeAutomationAction(action, ctx);
+          }
+        }
+      } catch (err) {
+        console.error('[Baileys] Erro na automação:', err);
+      }
+    }
+  }
+
+  private async executeAutomationAction(action: any, ctx: any) {
+    switch (action.type) {
+      case 'send_message':
+        if (action.config?.text) {
+          await this.sendMessage(ctx.instanceId, ctx.contact.phone, action.config.text, 'text');
+        }
+        break;
+      case 'create_lead':
+        if (action.config?.title && action.config?.stageId) {
+          db.createLead({
+            title: action.config.title,
+            stageId: action.config.stageId,
+            contactName: ctx.contact.name,
+            contactPhone: ctx.contact.phone,
+            value: action.config?.value,
+            notes: action.config?.notes,
+            tags: action.config?.tags
+          });
+        }
+        break;
+      case 'move_lead':
+        // TODO: implement when lead exists for contact
+        break;
+      case 'trigger_webhook':
+        if (action.config?.url) {
+          try {
+            await fetch(action.config.url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...ctx, action: action.config })
+            });
+          } catch (err) {
+            console.error('[Baileys] Webhook trigger failed:', err);
+          }
+        }
+        break;
+      case 'assign_agent':
+        if (action.config?.agentId) {
+          db.updateConversation(ctx.conversation.id, {
+            assignedAgentId: action.config.agentId,
+            assignedAgentName: action.config.agentName
+          });
+        }
+        break;
+    }
+  }
+
+  // ========== CHATBOT ==========
+
+  private async processChatbot(ctx: {
+    instanceId: string;
+    contact: Contact;
+    conversation: Conversation;
+    userMessage: string;
+  }) {
+    const config = db.getChatbotConfig();
+    if (!config.enabled || !config.menuOptions.length) return;
+
+    const isMenuRequest = ctx.userMessage.trim().toLowerCase().match(/^(menu|oi|olá|ola|inicio|início|start|ajuda|help)$/);
+    // Note: Conversation type doesn't have chatbotStep, so we track state differently
+
+    if (isMenuRequest) {
+      // Send menu
+      let menuText = config.welcomeMessage || 'Olá! Como posso ajudar?\n\n';
+      config.menuOptions.forEach((opt, i) => {
+        menuText += `${i + 1}. ${opt.title}\n`;
+      });
+      menuText += '\nDigite o número da opção desejada.';
+
+      await this.sendMessage(ctx.instanceId, ctx.contact.phone, menuText, 'text');
+      return;
+    }
+
+    const isOptionSelection = /^\d+$/.test(ctx.userMessage.trim());
+    if (isOptionSelection) {
+      const optionIndex = parseInt(ctx.userMessage.trim(), 10) - 1;
+      const option = config.menuOptions[optionIndex];
+      if (option) {
+        await this.sendMessage(ctx.instanceId, ctx.contact.phone, option.response, 'text');
+        return;
+      }
+    }
+
+    // Fallback to AI
+    if (config.aiEnabled && config.aiPrompt) {
+      try {
+        const reply = await aiService.generateChatbotReply(ctx.userMessage, [], config.aiPrompt);
+        await this.sendMessage(ctx.instanceId, ctx.contact.phone, reply, 'text');
+      } catch (err) {
+        console.error('[Baileys] AI chatbot error:', err);
+      }
+    }
+  }
+
+  // ========== WEBHOOKS ==========
+
+  public async dispatchWebhooks(event: string, payload: any, webhookId?: string) {
+    const webhooks = db.getWebhooks().filter(w => w.isActive && (w.events.includes('*') || w.events.includes(event)));
+    if (!webhooks.length) return [];
+
+    const results = await Promise.all(webhooks.map(async (wh) => {
+      if (webhookId && wh.id !== webhookId) return { webhookId: wh.id, ok: false, skipped: true };
+
+      const hmac = crypto.createHmac('sha256', wh.secret).update(JSON.stringify(payload)).digest('hex');
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-WhatsBot-Event': event,
+        'X-WhatsBot-Signature': `sha256=${hmac}`,
+        'X-WhatsBot-Delivery': crypto.randomUUID()
+      };
+
+      let attempt = 0;
+      const maxAttempts = 3;
+      while (attempt < maxAttempts) {
+        try {
+          const res = await fetch(wh.url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ event, payload, timestamp: new Date().toISOString() })
+          });
+          const ok = res.ok;
+          const startTime = Date.now();
+          const latencyMs = Date.now() - startTime;
+          db.addWebhookLog({
+            webhookId: wh.id,
+            event,
+            payload,
+            statusCode: res.status,
+            response: await res.text().catch(() => ''),
+            url: wh.url,
+            latencyMs
+          });
+          if (ok) return { webhookId: wh.id, ok: true };
+          attempt++;
+          await new Promise(r => setTimeout(r, 1000 * attempt));
+        } catch (err) {
+          attempt++;
+          if (attempt >= maxAttempts) {
+            db.addWebhookLog({
+              webhookId: wh.id,
+              event,
+              payload,
+              statusCode: 0,
+              response: String(err),
+              url: wh.url,
+              latencyMs: 0
+            });
+            return { webhookId: wh.id, ok: false, error: String(err) };
+          }
+          await new Promise(r => setTimeout(r, 1000 * attempt));
+        }
+      }
+      return { webhookId: wh.id, ok: false };
+    }));
+
+    return results;
+  }
+
+  // Broadcast helper for SSE
+  public broadcast(event: string, data: any) {
+    eventBus.emit('event', { event, data, timestamp: new Date().toISOString() });
+  }
+
+  // Public method to receive incoming messages (for webhook/simulation)
+  public async receiveIncomingMessage(
     instanceId: string,
-    fromPhone: string,
-    senderName: string,
+    from: string,
+    name: string,
     content: string,
     type: MessageType = 'text',
-    mediaUrl?: string,
-    flowPayload?: Record<string, any>
+    mediaUrl?: string
   ): Promise<ChatMessage> {
-    // Endpoint manual de simulação para testes (não exibe dados fictícios da aplicação)
-    const cleanPhone = fromPhone.replace(/\D/g, '');
+    const cleanPhone = from.replace(/\D/g, '');
     let contact = db.getContacts().find(c => c.phone === cleanPhone);
-
     const isNewContact = !contact;
+
     if (!contact) {
       contact = db.createContact({
-        name: senderName || `Lead ${cleanPhone.slice(-4)}`,
+        name,
         phone: cleanPhone,
         source: 'WhatsApp Inbound'
       });
-      await this.dispatchWebhooks('contact.created', { contact });
     }
 
-    const conversation = db.createOrGetConversation(instanceId, contact);
+    const instance = db.getInstance(instanceId);
+    if (!instance) throw new Error('Instância não encontrada');
+
+    const rawConversation = db.createOrGetConversation(instanceId, contact);
+    const conversation = db.getConversation(rawConversation.id) || rawConversation;
 
     const message = db.addMessage({
       conversationId: conversation.id,
       instanceId,
       fromMe: false,
       senderPhone: cleanPhone,
-      senderName: senderName || contact.name,
+      senderName: contact.name,
       type,
       content,
       mediaUrl,
       status: 'read'
     });
 
-    db.addLog('info', 'baileys', `Msg de teste de ${contact.name} (+${cleanPhone}): ${content.slice(0, 30)}`);
+    db.addLog('info', 'baileys', `Msg recebida de ${contact.name} (+${cleanPhone}): ${content.slice(0, 50)}`);
     this.broadcast('message.created', { message, conversationId: conversation.id, contact });
 
     await this.dispatchWebhooks('message.received', {
@@ -1472,273 +1857,24 @@ export class WhatsAppEngine implements IWhatsAppProvider {
       type
     });
 
-    await this.processAutomations({ instanceId, contact, conversation, message, isNewContact });
-    await this.processChatbot({ instanceId, contact, conversation, userMessage: content, isNewContact });
+    // Run automations
+    await this.processAutomations({
+      instanceId,
+      contact,
+      conversation,
+      message,
+      isNewContact
+    });
+
+    // Run chatbot
+    await this.processChatbot({
+      instanceId,
+      contact,
+      conversation,
+      userMessage: content
+    });
 
     return message;
-  }
-
-  // ========== AUTOMATIONS & CHATBOT ==========
-
-  private async processAutomations(context: {
-    instanceId: string;
-    contact: Contact;
-    conversation: Conversation;
-    message: ChatMessage;
-    isNewContact: boolean;
-  }) {
-    const automations = db.getAutomations().filter(a => a.isActive);
-
-    for (const auto of automations) {
-      let shouldTrigger = false;
-
-      if (auto.trigger === 'contact_created' && context.isNewContact) {
-        shouldTrigger = true;
-      } else if (auto.trigger === 'message_received') {
-        shouldTrigger = true;
-      } else if (auto.trigger === 'keyword_matched') {
-        const keyword = auto.triggerConfig.keyword?.toLowerCase();
-        if (keyword && context.message.content.toLowerCase().includes(keyword)) {
-          shouldTrigger = true;
-        }
-      }
-
-      if (shouldTrigger) {
-        auto.executionCount++;
-        auto.lastExecutedAt = new Date().toISOString();
-        db.updateAutomation(auto.id, { executionCount: auto.executionCount, lastExecutedAt: auto.lastExecutedAt });
-        db.addLog('info', 'automation', `Regra executada: "${auto.title}" para ${context.contact.name}`);
-
-        for (const action of auto.actions) {
-          if (action.type === 'send_message' && action.config.message) {
-            setTimeout(() => {
-              void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, action.config.message)
-                .catch(err => db.addLog('error', 'automation', `Falha ao enviar mensagem da regra "${auto.title}": ${err instanceof Error ? err.message : String(err)}`));
-            }, 1000);
-          } else if (action.type === 'create_lead') {
-            const existingLead = db.getLeads().find(l => l.contactId === context.contact.id);
-            if (!existingLead) {
-              const newLead = db.createLead({
-                title: `Oportunidade - ${context.contact.name}`,
-                contactId: context.contact.id,
-                contactName: context.contact.name,
-                contactPhone: context.contact.phone,
-                company: context.contact.company,
-                stageId: action.config.stageId || 'stage-novo',
-                pipelineId: action.config.pipelineId || 'pipeline-default',
-                value: action.config.initialValue || 2000,
-                priority: 'medium',
-                tags: context.contact.tags
-              });
-              this.broadcast('lead.created', { lead: newLead });
-              await this.dispatchWebhooks('lead.created', { lead: newLead });
-            }
-          } else if (action.type === 'add_tag' && action.config.tag) {
-            const updatedTags = Array.from(new Set([...context.contact.tags, action.config.tag]));
-            db.updateContact(context.contact.id, { tags: updatedTags });
-          } else if (action.type === 'move_lead') {
-            const lead = db.getLeads().find(l => l.contactId === context.contact.id);
-            if (lead && action.config.stageId) {
-              const moved = db.moveLeadStage(lead.id, action.config.stageId);
-              if (moved) {
-                this.broadcast('lead.updated', { lead: moved });
-                await this.dispatchWebhooks('lead.moved', { lead: moved });
-              }
-            }
-          } else if (action.type === 'trigger_webhook') {
-            await this.dispatchWebhooks(action.config.event || 'automation.triggered', {
-              contact: context.contact,
-              ruleTitle: auto.title
-            });
-          }
-        }
-      }
-    }
-  }
-
-  private async processChatbot(context: {
-    instanceId: string;
-    contact: Contact;
-    conversation: Conversation;
-    userMessage: string;
-    isNewContact: boolean;
-  }) {
-    const config = db.getChatbotConfig();
-    if (!config.enabled) return;
-    const businessTimezone = config.businessHours.timezone || 'America/Sao_Paulo';
-    const localDayKey = (date: Date) => {
-      const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: businessTimezone,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      }).formatToParts(date);
-      const part = (type: string) => parts.find(item => item.type === type)?.value || '';
-      return `${part('year')}-${part('month')}-${part('day')}`;
-    };
-
-    if (config.businessHours.enabled) {
-      const now = new Date();
-      const [startHour, startMinute] = config.businessHours.start.split(':').map(Number);
-      const [endHour, endMinute] = config.businessHours.end.split(':').map(Number);
-      const timeParts = new Intl.DateTimeFormat('en-GB', {
-        timeZone: businessTimezone,
-        hour: '2-digit',
-        minute: '2-digit',
-        hourCycle: 'h23'
-      }).formatToParts(now);
-      const currentHour = Number(timeParts.find(item => item.type === 'hour')?.value);
-      const currentMinute = Number(timeParts.find(item => item.type === 'minute')?.value);
-      const currentMinutes = currentHour * 60 + currentMinute;
-      const startMinutes = startHour * 60 + startMinute;
-      const endMinutes = endHour * 60 + endMinute;
-      const weekday = new Intl.DateTimeFormat('en-US', { timeZone: businessTimezone, weekday: 'short' })
-        .format(now).toLowerCase();
-      const weekdayNumber: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
-      const isWorkingDay = config.businessHours.workDays.includes(weekdayNumber[weekday]);
-      const inBusinessHours = isWorkingDay &&
-        Number.isFinite(startMinutes) &&
-        Number.isFinite(endMinutes) &&
-        currentMinutes >= startMinutes &&
-        currentMinutes <= endMinutes;
-
-      if (!inBusinessHours) {
-        const lastNotice = context.conversation.lastOutOfOfficeAt
-          ? new Date(context.conversation.lastOutOfOfficeAt)
-          : undefined;
-        const alreadyNotifiedToday = lastNotice &&
-          !Number.isNaN(lastNotice.getTime()) &&
-          localDayKey(lastNotice) === localDayKey(now);
-        if (config.outOfOfficeMessage && !alreadyNotifiedToday) {
-          void this.sendMessage(
-            context.instanceId,
-            context.contact.whatsappJid || context.contact.phone,
-            config.outOfOfficeMessage
-          ).then(() => {
-            db.updateConversation(context.conversation.id, { lastOutOfOfficeAt: now.toISOString() });
-          }).catch(err => db.addLog('error', 'ai', `Falha ao enviar mensagem fora do expediente: ${err instanceof Error ? err.message : String(err)}`));
-        }
-        return;
-      }
-    }
-
-    const welcomePrefix = context.isNewContact && config.welcomeMessage
-      ? `${config.welcomeMessage.trim()}\n\n`
-      : '';
-
-    const matchOption = config.menuOptions.find(opt => opt.key === context.userMessage.trim());
-    if (matchOption) {
-      const response = welcomePrefix + matchOption.response;
-      setTimeout(() => {
-        void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, response)
-          .catch(err => db.addLog('error', 'ai', `Falha ao enviar resposta de menu: ${err instanceof Error ? err.message : String(err)}`));
-      }, 1000);
-      return;
-    }
-
-    if (config.aiEnabled) {
-      setTimeout(async () => {
-        try {
-          const history = db.getMessages(context.conversation.id)
-            .slice(-11, -1)
-            .map(message => ({
-              role: message.fromMe ? 'model' as const : 'user' as const,
-              content: message.content
-            }));
-          const aiReply = await aiService.generateChatbotReply(context.userMessage, history, config.aiPrompt);
-          if (aiReply) {
-            await this.sendMessage(
-              context.instanceId,
-              context.contact.whatsappJid || context.contact.phone,
-              welcomePrefix + aiReply
-            );
-          } else if (welcomePrefix) {
-            await this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, welcomePrefix.trim());
-          }
-        } catch (err) {
-          console.error('[Chatbot AI Error]', err);
-          db.addLog('error', 'ai', `Falha no chatbot: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }, 1800);
-    } else if (welcomePrefix) {
-      void this.sendMessage(context.instanceId, context.contact.whatsappJid || context.contact.phone, welcomePrefix.trim())
-        .catch(err => db.addLog('error', 'ai', `Falha ao enviar boas-vindas: ${err instanceof Error ? err.message : String(err)}`));
-    }
-  }
-
-  // ========== WEBHOOKS ==========
-
-  async dispatchWebhooks(event: string, payload: any, onlyWebhookId?: string): Promise<Array<{ webhookId: string; statusCode: number; ok: boolean; response: string }>> {
-    const webhooks = db.getWebhooks().filter(w =>
-      w.isActive &&
-      (!onlyWebhookId || w.id === onlyWebhookId) &&
-      (onlyWebhookId !== undefined || w.events.includes(event) || w.events.includes('*'))
-    );
-    const results: Array<{ webhookId: string; statusCode: number; ok: boolean; response: string }> = [];
-
-    for (const wh of webhooks) {
-      const startTime = Date.now();
-      const payloadString = JSON.stringify({ event, timestamp: new Date().toISOString(), data: payload });
-      const signingSecret = wh.secret || `whsec_${crypto.randomBytes(32).toString('hex')}`;
-      if (!wh.secret) db.updateWebhook(wh.id, { secret: signingSecret });
-      const signature = crypto.createHmac('sha256', signingSecret).update(payloadString).digest('hex');
-
-      try {
-        const target = await validatePublicHttpUrl(wh.url);
-        const response = await fetch(target, {
-          method: 'POST',
-          redirect: 'manual',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-WAConnect-Event': event,
-            'X-WAConnect-Signature': signature
-          },
-          body: payloadString,
-          signal: AbortSignal.timeout(4000)
-        });
-        const responseText = await response.text();
-        const status = response.status;
-        const ok = response.ok;
-        const deliveredAt = new Date().toISOString();
-        const latency = Date.now() - startTime;
-
-        db.updateWebhook(wh.id, {
-          lastDeliveryStatus: status,
-          lastDeliveryAt: deliveredAt,
-          failureCount: ok ? 0 : (wh.failureCount || 0) + 1
-        });
-        db.addWebhookLog({
-          webhookId: wh.id,
-          url: wh.url,
-          event,
-          statusCode: status,
-          latencyMs: latency,
-          payload,
-          response: responseText.slice(0, 150)
-        });
-        results.push({ webhookId: wh.id, statusCode: status, ok, response: responseText.slice(0, 150) });
-      } catch (err: any) {
-        const deliveredAt = new Date().toISOString();
-        const failureCount = (wh.failureCount || 0) + 1;
-        db.updateWebhook(wh.id, { lastDeliveryStatus: 500, lastDeliveryAt: deliveredAt, failureCount });
-        db.addWebhookLog({
-          webhookId: wh.id,
-          url: wh.url,
-          event,
-          statusCode: 500,
-          latencyMs: Date.now() - startTime,
-          payload,
-          response: err.message || 'Connection timeout'
-        });
-        results.push({ webhookId: wh.id, statusCode: 500, ok: false, response: err.message || 'Connection timeout' });
-      }
-    }
-
-    return results;
-  }
-
-  broadcast(event: string, data: any) {
-    eventBus.emit('event', { event, data, timestamp: new Date().toISOString() });
   }
 }
 
