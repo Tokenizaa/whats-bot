@@ -46,6 +46,7 @@ interface ActiveRuntimeSession {
   attemptId: number;
   socket: ManagedBaileysSocket;
   auth: OpenedInstanceAuth;
+  isOpen: boolean;
   unsubscribeEvents: () => void;
 }
 
@@ -105,7 +106,8 @@ export class BaileysMotor {
     const row = this.db
       .prepare('SELECT status FROM instances WHERE id = ?')
       .get(instanceId) as { status: InstanceStatus } | undefined;
-    return row?.status === 'connected' && this.activeSessions.has(instanceId);
+    const session = this.activeSessions.get(instanceId);
+    return row?.status === 'connected' && session?.isOpen === true;
   }
 
   async connectInstance(instanceId: string, options?: { reason?: string }): Promise<void> {
@@ -114,12 +116,28 @@ export class BaileysMotor {
 
       this.clearReconnectTimer(instanceId);
 
-      const exists = this.db.prepare('SELECT id FROM instances WHERE id = ?').get(instanceId);
-      if (!exists) {
+      const currentRow = this.db
+        .prepare('SELECT id, status FROM instances WHERE id = ?')
+        .get(instanceId) as { id: string; status: InstanceStatus } | undefined;
+      if (!currentRow) {
         throw new Error('Instância não encontrada.');
       }
 
-      // Tear down any superseded socket cleanly without wiping auth creds
+      // Connecting is idempotent: never replace a live socket because the UI
+      // retried a request or the operator clicked Connect twice.
+      const active = this.activeSessions.get(instanceId);
+      if (
+        active &&
+        ['connecting', 'qr_ready', 'connected', 'reconnecting'].includes(currentRow.status)
+      ) {
+        this.logger.info('motor', 'Conexão já está em andamento; tentativa duplicada ignorada', {
+          instanceId,
+          context: { attemptId: active.attemptId, status: currentRow.status, socketOpen: active.isOpen },
+        });
+        return;
+      }
+
+      // Tear down only a genuinely stale/superseded socket, preserving auth creds.
       await this.teardownActiveSession(instanceId, 'replaced_by_new_connect_attempt');
 
       const attemptId = (this.attemptCounters.get(instanceId) ?? 0) + 1;
@@ -180,6 +198,7 @@ export class BaileysMotor {
           attemptId,
           socket,
           auth,
+          isOpen: false,
           unsubscribeEvents: () => {},
         };
 
@@ -278,7 +297,7 @@ export class BaileysMotor {
       .prepare('SELECT status FROM instances WHERE id = ?')
       .get(input.instanceId) as { status: InstanceStatus } | undefined;
 
-    if (!session || row?.status !== 'connected') {
+    if (!session || !session.isOpen || row?.status !== 'connected') {
       throw new Error('Instância não está conectada ao WhatsApp.');
     }
 
@@ -499,6 +518,7 @@ export class BaileysMotor {
       }
 
       if (update.connection === 'open') {
+        session.isOpen = true;
         const me = socket.user ?? auth.state.creds.me;
         const normalizedJid = me?.id ? jidNormalizedUser(me.id) : null;
         const normalizedLid = me?.lid ? jidNormalizedUser(me.lid) : null;
@@ -526,6 +546,7 @@ export class BaileysMotor {
       }
 
       if (update.connection === 'close') {
+        session.isOpen = false;
         await this.handleConnectionClose(session, update.lastDisconnect?.error);
       }
     }
